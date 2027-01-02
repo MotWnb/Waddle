@@ -264,6 +264,82 @@ describe('toggleTaskDone', () => {
     const next = tasks.find((t) => t.id !== sub.id && t.id !== parent.id)!;
     expect(next.parent_task_id).toBe(parent.id);
   });
+
+  it('preserves the month-end anchor across multiple recurring completions', async () => {
+    const task = await db.createTask(env.DB, userId, {
+      projectId, title: 'Month end', dueDate: '2026-01-31', repeatRule: 'monthly',
+    });
+    const expected = [
+      '2026-02-28', '2026-03-31', '2026-04-30', '2026-05-31',
+      '2026-06-30', '2026-07-31', '2026-08-31',
+    ];
+    let current = task;
+    for (const dueDate of expected) {
+      const result = await db.setTaskDone(env.DB, userId, current.id, true);
+      expect(result).toEqual({ changed: true, nextOccurrenceCreated: true });
+      const tasks = await db.listTasksByProject(env.DB, userId, projectId);
+      const next = tasks.find((t) => t.id !== current.id && t.done_at === null)!;
+      expect(next.due_date).toBe(dueDate);
+      expect(next.repeat_rule).toBe('monthly:31');
+      current = next;
+    }
+  });
+
+  it('is idempotent when the same recurring completion is retried', async () => {
+    const task = await db.createTask(env.DB, userId, {
+      projectId, title: 'Idempotent', dueDate: '2026-03-10', repeatRule: 'daily',
+    });
+
+    expect(await db.setTaskDone(env.DB, userId, task.id, true))
+      .toEqual({ changed: true, nextOccurrenceCreated: true });
+    expect(await db.setTaskDone(env.DB, userId, task.id, true))
+      .toEqual({ changed: false, nextOccurrenceCreated: false });
+    expect(await db.toggleTaskDone(env.DB, userId, task.id))
+      .toEqual({ changed: true, nextOccurrenceCreated: false });
+
+    const tasks = await db.listTasksByProject(env.DB, userId, projectId);
+    expect(tasks).toHaveLength(2);
+    expect(tasks.filter((t) => t.due_date === '2026-03-11')).toHaveLength(1);
+  });
+
+  it('spawns at most one occurrence under concurrent completion requests', async () => {
+    const task = await db.createTask(env.DB, userId, {
+      projectId, title: 'Concurrent', dueDate: '2026-03-10', repeatRule: 'weekly',
+    });
+
+    const [first, second, third] = await Promise.all([
+      db.setTaskDone(env.DB, userId, task.id, true),
+      db.setTaskDone(env.DB, userId, task.id, true),
+      db.toggleTaskDone(env.DB, userId, task.id),
+    ]);
+
+    expect([first, second, third].filter((r) => r.nextOccurrenceCreated)).toHaveLength(1);
+    const tasks = await db.listTasksByProject(env.DB, userId, projectId);
+    expect(tasks).toHaveLength(2);
+    expect(tasks.filter((t) => t.due_date === '2026-03-17')).toHaveLength(1);
+  });
+
+  it('does not create a partial recurring transition when the occurrence insert fails', async () => {
+    const task = await db.createTask(env.DB, userId, {
+      projectId, title: 'Atomic failure', dueDate: '2026-03-10', repeatRule: 'daily',
+    });
+    const failingDb = Object.create(env.DB) as D1Database;
+    let batchCalls = 0;
+    failingDb.batch = (async (statements: D1PreparedStatement[]) => {
+      batchCalls++;
+      if (batchCalls === 1) {
+        throw new Error('injected recurring batch failure');
+      }
+      return env.DB.batch(statements);
+    }) as D1Database['batch'];
+
+    await expect(db.setTaskDone(failingDb, userId, task.id, true))
+      .rejects.toThrow('injected recurring batch failure');
+    expect(batchCalls).toBe(1);
+
+    const [reloaded] = await db.listTasksByProject(env.DB, userId, projectId);
+    expect(reloaded.done_at).toBeNull();
+  });
 });
 
 describe('deleteTask', () => {
@@ -351,11 +427,14 @@ describe('listOpenDatedTasks', () => {
 });
 
 describe('push notifications', () => {
+  const validP256dh = 'BAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc';
+  const validAuth = 'CQkJCQkJCQkJCQkJCQkJCQ';
+
   it('savePushSubscription upserts on endpoint, listTasksDueForNotification joins subscriptions, markTaskNotified excludes it after', async () => {
-    await db.savePushSubscription(env.DB, userId, 'https://push.example/abc', 'p256dh-key', 'auth-key');
+    await db.savePushSubscription(env.DB, userId, 'https://push.example/abc', validP256dh, validAuth);
     // Re-subscribing the same endpoint (e.g. the browser handing back the
     // same one) updates in place rather than erroring on the unique index.
-    await db.savePushSubscription(env.DB, userId, 'https://push.example/abc', 'p256dh-key-2', 'auth-key-2');
+    await db.savePushSubscription(env.DB, userId, 'https://push.example/abc', validP256dh, validAuth);
 
     const due = await db.createTask(env.DB, userId, {
       projectId, title: 'Standup', dueDate: '2026-03-10', dueTime: '09:00',
@@ -366,7 +445,7 @@ describe('push notifications', () => {
     const notifications = await db.listTasksDueForNotification(env.DB, '2026-03-10', '09:05');
     expect(notifications).toHaveLength(1);
     expect(notifications[0].id).toBe(due.id);
-    expect(notifications[0].p256dh).toBe('p256dh-key-2');
+    expect(notifications[0].p256dh).toBe(validP256dh);
 
     await db.markTaskNotified(env.DB, due.id);
     const afterNotified = await db.listTasksDueForNotification(env.DB, '2026-03-10', '09:05');
@@ -374,7 +453,7 @@ describe('push notifications', () => {
   });
 
   it('rescheduling a notified task\'s due date/time clears notified_at so it can fire again', async () => {
-    await db.savePushSubscription(env.DB, userId, 'https://push.example/xyz', 'p', 'a');
+    await db.savePushSubscription(env.DB, userId, 'https://push.example/xyz', validP256dh, validAuth);
     const task = await db.createTask(env.DB, userId, {
       projectId, title: 'Reschedule me', dueDate: '2026-03-10', dueTime: '09:00',
     });
@@ -386,12 +465,47 @@ describe('push notifications', () => {
   });
 
   it('deletePushSubscription removes only that user\'s subscription', async () => {
-    await db.savePushSubscription(env.DB, userId, 'https://push.example/mine', 'p', 'a');
-    await db.savePushSubscription(env.DB, otherUserId, 'https://push.example/theirs', 'p', 'a');
+    await db.savePushSubscription(env.DB, userId, 'https://push.example/mine', validP256dh, validAuth);
+    await db.savePushSubscription(env.DB, otherUserId, 'https://push.example/theirs', validP256dh, validAuth);
     await db.deletePushSubscription(env.DB, userId, 'https://push.example/theirs');
 
     await db.createTask(env.DB, userId, { projectId, title: 'Mine', dueDate: '2026-03-10', dueTime: '09:00' });
     const notifications = await db.listTasksDueForNotification(env.DB, '2026-03-10', '09:05');
     expect(notifications.map((n) => n.endpoint)).toEqual(['https://push.example/mine']);
+  });
+
+  it('rejects cross-user endpoint reuse without reassigning ownership', async () => {
+    await db.savePushSubscription(env.DB, userId, 'https://push.example/shared', validP256dh, validAuth);
+    await expect(
+      db.savePushSubscription(env.DB, otherUserId, 'https://push.example/shared', validP256dh, validAuth),
+    ).rejects.toThrow(db.ConflictError);
+
+    const row = await env.DB.prepare('SELECT user_id FROM push_subscriptions WHERE endpoint = ?')
+      .bind('https://push.example/shared').first<{ user_id: number }>();
+    expect(row?.user_id).toBe(userId);
+  });
+
+  it('allows the owner to re-subscribe the same endpoint', async () => {
+    await db.savePushSubscription(env.DB, userId, 'https://push.example/owner', validP256dh, validAuth);
+    await expect(
+      db.savePushSubscription(env.DB, userId, 'https://push.example/owner', validP256dh, validAuth),
+    ).resolves.toBeUndefined();
+
+    const row = await env.DB.prepare('SELECT user_id FROM push_subscriptions WHERE endpoint = ?')
+      .bind('https://push.example/owner').first<{ user_id: number }>();
+    expect(row?.user_id).toBe(userId);
+  });
+
+  it('rejects unsafe endpoints and malformed keys at the persistence layer', async () => {
+    await expect(
+      db.savePushSubscription(env.DB, userId, 'http://169.254.169.254/latest/meta-data/', validP256dh, validAuth),
+    ).rejects.toThrow(db.ValidationError);
+    await expect(
+      db.savePushSubscription(env.DB, userId, 'https://push.example/bad-keys', 'p', 'a'),
+    ).rejects.toThrow(db.ValidationError);
+
+    const row = await env.DB.prepare('SELECT COUNT(*) AS count FROM push_subscriptions WHERE user_id = ?')
+      .bind(userId).first<{ count: number }>();
+    expect(row?.count).toBe(0);
   });
 });

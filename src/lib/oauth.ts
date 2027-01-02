@@ -1,10 +1,10 @@
 import {
-  OAuthProvider, AuthorizationError, type OAuthHelpers, type ConsentDescription,
+  OAuthProvider, OAuthError, AuthorizationError, type OAuthHelpers, type ConsentDescription,
 } from '@cloudflare/workers-oauth-provider';
 import { brandFor } from './brand';
 import { mcpPreflight, serveMcp } from './mcp';
 import { getUserByEmail } from './users';
-import { parseCookies, timingSafeEqual, verifyJWT } from '../utils/auth';
+import { getValidSession, isAllowedEmail, isAllowedOrigin, timingSafeEqual } from '../utils/auth';
 
 // OAuth 2.1 for /api/mcp: an MCP client registers itself, the person signs in
 // with their usual SSO and clicks Allow, and the client gets a token for that
@@ -14,12 +14,25 @@ export interface OAuthEnv {
   OAUTH_KV: KVNamespace;
   OAUTH_PROVIDER: OAuthHelpers;
   JWT_SECRET: string;
+  JWT_SECRET_PREVIOUS?: string;
+  ALLOWED_EMAILS?: string;
   MCP_TOKEN?: string;
   MCP_USER_EMAIL?: string;
   BRAND?: string;
 }
 
 type Props = { email: string };
+
+function assertAllowlistedOauthProps(
+  props: unknown, allowedEmails: string | undefined,
+): asserts props is Props {
+  const email = typeof props === 'object' && props !== null && 'email' in props
+    ? String((props as { email: unknown }).email)
+    : '';
+  if (!isAllowedEmail(email, allowedEmails)) {
+    throw new OAuthError('invalid_grant', { description: 'Email is not allowlisted' });
+  }
+}
 
 export function withOAuth(
   request: Request, env: unknown, ctx: ExecutionContext, app: () => Response | Promise<Response>,
@@ -36,8 +49,11 @@ export function withOAuth(
     apiHandler: {
       async fetch(req: Request, e: OAuthEnv, c: ExecutionContext) {
         if (req.method === 'OPTIONS') return mcpPreflight();
-        const user = await getUserByEmail(e.DB, (c as ExecutionContext<Props>).props.email);
-        return user ? serveMcp(req, user) : new Response('Unknown user', { status: 403 });
+        const email = (c as ExecutionContext<Props>).props.email;
+        if (!isAllowedEmail(email, e.ALLOWED_EMAILS)) return new Response('Forbidden', { status: 403 });
+        const user = await getUserByEmail(e.DB, email);
+        if (!user || !isAllowedEmail(user.email, e.ALLOWED_EMAILS)) return new Response('Forbidden', { status: 403 });
+        return serveMcp(req, user);
       },
     },
     defaultHandler: {
@@ -47,7 +63,11 @@ export function withOAuth(
     },
     resolveExternalToken: async ({ token, env: e }) => {
       if (!e.MCP_TOKEN || !e.MCP_USER_EMAIL || !timingSafeEqual(token, e.MCP_TOKEN)) return null;
+      if (!isAllowedEmail(e.MCP_USER_EMAIL, e.ALLOWED_EMAILS)) return null;
       return { props: { email: e.MCP_USER_EMAIL }, audience: resource };
+    },
+    tokenExchangeCallback: async ({ props, env: e }) => {
+      assertAllowlistedOauthProps(props, e.ALLOWED_EMAILS);
     },
   });
   return provider.fetch(request, env as OAuthEnv, ctx);
@@ -81,11 +101,12 @@ async function authorize(request: Request, env: OAuthEnv): Promise<Response> {
   const url = new URL(request.url);
   const name = brandFor(env.BRAND).name;
   const oauth = env.OAUTH_PROVIDER;
-  const session = await verifyJWT(parseCookies(request.headers.get('cookie'))['auth-token'] ?? '', env.JWT_SECRET);
+  const session = await getValidSession(
+    request, env.DB, env.JWT_SECRET, env.ALLOWED_EMAILS, env.JWT_SECRET_PREVIOUS,
+  );
   try {
     if (request.method === 'POST') {
-      // SameSite=Lax keeps the session cookie off cross-site POSTs, and the
-      // handle is bound to the browser that opened the page.
+      if (!isAllowedOrigin(request)) return page('Forbidden', '<p>Cross-origin consent is not allowed.</p>', 403);
       if (!session) return page('Signed out', '<p>Start connecting again from your app.</p>', 401);
       const form = await request.formData();
       const handle = String(form.get('handle'));
@@ -96,7 +117,7 @@ async function authorize(request: Request, env: OAuthEnv): Promise<Response> {
       const approved = await oauth.approveConsent(request, handle);
       const { redirectTo } = await oauth.completeAuthorization({
         request: approved.request,
-        userId: session.sub,
+        userId: String(session.id),
         metadata: {},
         scope: approved.request.scope,
         props: { email: session.email } satisfies Props,

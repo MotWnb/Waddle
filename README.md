@@ -13,7 +13,7 @@ A self-hosted Todoist alternative that talks to Claude natively: task management
 
 ![Statistics page: streaks, a GitHub-style activity heatmap, and day/hour breakdowns](docs/screenshot.png)
 
-Astro SSR on Cloudflare Workers, D1 for storage, Google/GitHub/Microsoft SSO restricted to one domain of your choosing (no forking required, see below). Runs comfortably on Cloudflare's free tier for a small team, so self-hosting costs $0 where a per-seat SaaS plan doesn't.
+Astro SSR on Cloudflare Workers, D1 for storage, GitHub OAuth (with optional Google/Microsoft providers) restricted to an exact email allowlist (`ALLOWED_EMAILS`) that you control (no forking required, see below). Runs comfortably on Cloudflare's free tier for a small team, so self-hosting costs $0 where a per-seat SaaS plan doesn't.
 
 ## Try it with Claude
 
@@ -99,7 +99,7 @@ flowchart LR
     B[Browser / installed app] --> W[Cloudflare Worker<br>Astro SSR]
     C[Claude] -- MCP --> W
     W --> D[(D1 database)]
-    W -- sign in --> O[Google / GitHub / Microsoft]
+    W -- sign in --> O[GitHub OAuth<br/>Google / Microsoft optional]
     T[Cron, every 5 min] --> W
     W -- Web Push --> B
 ```
@@ -113,7 +113,7 @@ No prior Cloudflare experience needed: every piece is explained as you hit it. A
 
 **What you'll need**, all free:
 - A [Cloudflare account](https://dash.cloudflare.com/sign-up). This is where the app actually runs (Cloudflare Workers is their serverless hosting; think "Vercel/Netlify, but also gives you a free database").
-- A [Google Cloud](https://console.cloud.google.com) account, only used to create the "Sign in with Google" credential, nothing else.
+- A [GitHub](https://github.com) account, used to create the OAuth App for browser sign-in. Google Cloud and Azure accounts are only needed if you opt into those optional providers.
 - Node.js 22+ installed locally.
 
 ### 1. Get the code and log in to Cloudflare
@@ -131,24 +131,24 @@ npx wrangler login   # opens your browser to connect this CLI to your Cloudflare
 
 </details>
 
-### 2. Create your own database and session store
+### 2. Create your own database
 
 <details>
 <summary>Show steps</summary>
 
-This app needs two Cloudflare resources under your own account (also free). Start from the example config, then create them:
+This app needs one required Cloudflare resource under your own account (also free), plus KV namespaces for MCP sign-in and notification delivery state. Start from the example config, then create them:
 
 ```bash
 cp wrangler.example.toml wrangler.toml
 npx wrangler d1 create todo-app
-npx wrangler kv namespace create SESSION
 npx wrangler kv namespace create OAUTH_KV   # optional: sign-in for MCP clients
+npx wrangler kv namespace create todo-app-notification-state  # required for push retry state
 ```
 
 - **D1** is Cloudflare's hosted SQL database (think "free hosted SQLite"). Every project and task lives here.
-- **KV** is a simple key-value store: `SESSION` remembers who's logged in, `OAUTH_KV` holds the sign-ins of MCP clients. Skip the second one by deleting its block from `wrangler.toml`.
+- **KV** is a simple key-value store: `OAUTH_KV` holds the sign-ins of MCP clients (skip its block if you don't use MCP OAuth); `NOTIFICATION_STATE` holds per-delivery retry/backoff state for the 5-minute push sweep. Keep `NOTIFICATION_STATE` bound whenever push notifications are enabled — without it the sweep fails closed (`state_unavailable`) rather than falsely marking tasks as notified. Browser login uses signed JWT cookies and needs no KV.
 
-Each command prints a block of TOML like this. Copy the `database_id` (from the first command) and each `id` (from the others) into `wrangler.toml`, replacing the placeholders on those same lines:
+Each command prints a block of TOML like this. Copy the `database_id` (from the first command) and the optional `id` (from the KV command) into `wrangler.toml`, replacing the placeholders on those same lines:
 
 ```toml
 database_id = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"   # from `wrangler d1 create`
@@ -164,17 +164,17 @@ Also change `name` at the top of `wrangler.toml` to whatever you want your Worke
 <details>
 <summary>Show steps</summary>
 
-Google is required; GitHub and Microsoft are optional extra sign-in buttons. Set up only what you want to offer, using your actual `workers.dev` URL from step 2 wherever you see `<your-app>`.
+GitHub OAuth is required for browser sign-in in the GitHub-only deployment. Google and Microsoft are optional additional providers and are omitted unless you configure them. Use your actual `workers.dev` URL from step 2 wherever you see `<your-app>`.
 
-**Google**: in [Google Cloud Console](https://console.cloud.google.com/apis/credentials), create a project if you don't have one, then **Create Credentials → OAuth client ID → Application type: Web application**. Add these under "Authorized redirect URIs":
+**GitHub (required)**: in GitHub → Settings → Developer settings → OAuth Apps → New OAuth App, set the Homepage URL to `https://<your-domain>` and the Authorization callback URL to `https://<your-domain>/api/auth/callback/github`. The callback path is `/api/auth/callback/github`, i.e. `${origin}/api/auth/callback/github` relative to the deployment origin. When changing your custom domain, update the GitHub OAuth App's Homepage URL and Authorization callback URL to the new origin before switching traffic; the callback is derived from the request origin, so an unregistered origin fails at GitHub.
+
+**Google (optional, omitted for this deployment)**: in [Google Cloud Console](https://console.cloud.google.com/apis/credentials), create a project if you don't have one, then **Create Credentials → OAuth client ID → Application type: Web application**. Add these under "Authorized redirect URIs":
 - `https://<your-app>.<your-subdomain>.workers.dev/api/auth/callback`
 - `http://localhost:4321/api/auth/callback`
 
-**GitHub** (optional): in GitHub → Settings → Developer settings → OAuth Apps → New OAuth App, set the callback URL to `https://<your-app>.<your-subdomain>.workers.dev/api/auth/callback/github`.
-
 **Microsoft** (optional): in the Azure Portal → Entra ID → App registrations → New registration, add a Web redirect URI: `https://<your-app>.<your-subdomain>.workers.dev/api/auth/callback/microsoft`. Also set `AUTH_MICROSOFT_TENANT` to your own tenant ID (the "Directory (tenant) ID" on the app registration); without it the Microsoft button stays off.
 
-Each one gives you a client ID and client secret, needed in the next step.
+Each configured provider gives you a client ID and client secret, needed in the next step.
 
 </details>
 
@@ -183,20 +183,20 @@ Each one gives you a client ID and client secret, needed in the next step.
 <details>
 <summary>Show steps</summary>
 
-Copy `.env.example` to `.dev.vars` and fill in real values: the Google client ID/secret from step 3, a random 32+ character string for `JWT_SECRET`, and your own email's domain for `ALLOWED_EMAIL_DOMAIN` (this is what restricts sign-in to your organization, for every provider). Add `AUTH_GITHUB_ID`/`AUTH_GITHUB_SECRET` and/or `AUTH_MICROSOFT_ID`/`AUTH_MICROSOFT_SECRET` only if you set those up in step 3; leaving a pair unset just hides that provider's button. See the comments in that file and `CLAUDE.md` for what everything else does; most of it is optional.
+Copy `.env.example` to `.dev.vars` and fill in the required GitHub-only values: a random 32+ character string for `JWT_SECRET`, the exact email addresses allowed to sign in (comma-separated) for `ALLOWED_EMAILS` (this is the server-side gate for every provider; missing or empty fails closed), and the GitHub client ID/secret from step 3 as `AUTH_GITHUB_ID` and `AUTH_GITHUB_SECRET`. Google credentials are not required for this deployment and are omitted from `.env.example`; optional Google/Microsoft values are commented out if you want to enable them later. See the comments in that file and `CLAUDE.md` for what everything else does; most of it is optional.
 
 `.dev.vars` only covers your local machine. For the live deployment, push each one individually. This prompts you to paste the value; it doesn't take it as a command argument:
 ```bash
 npx wrangler secret put JWT_SECRET
-npx wrangler secret put AUTH_GOOGLE_ID
-npx wrangler secret put AUTH_GOOGLE_SECRET
-npx wrangler secret put ALLOWED_EMAIL_DOMAIN
-# Optional, only if you set up GitHub and/or Microsoft sign-in:
+npx wrangler secret put ALLOWED_EMAILS
 npx wrangler secret put AUTH_GITHUB_ID
 npx wrangler secret put AUTH_GITHUB_SECRET
-npx wrangler secret put AUTH_MICROSOFT_ID
-npx wrangler secret put AUTH_MICROSOFT_SECRET
-npx wrangler secret put AUTH_MICROSOFT_TENANT
+# Optional, only if you enable Google and/or Microsoft sign-in:
+# npx wrangler secret put AUTH_GOOGLE_ID
+# npx wrangler secret put AUTH_GOOGLE_SECRET
+# npx wrangler secret put AUTH_MICROSOFT_ID
+# npx wrangler secret put AUTH_MICROSOFT_SECRET
+# npx wrangler secret put AUTH_MICROSOFT_TENANT
 ```
 
 </details>
@@ -230,9 +230,10 @@ npx wrangler dev            # Preview against a Cloudflare Worker runtime locall
 npm run deploy             # Build and deploy to Cloudflare
 npm run db:migrate:local   # Apply migrations to the local D1 database
 npm run db:migrate:remote  # Apply migrations to production
+npm run db:backup:roundtrip  # Verify D1 backup/restore on disposable local D1
 ```
 
-See `CLAUDE.md` for architecture, the full list of required secrets, and the MCP tool reference.
+See `CLAUDE.md` for architecture, the full list of required secrets, and the MCP tool reference. For KV backup/rebuild, secret rotation, `ALLOWED_EMAILS` containment, OAuth callback changes, and Cloudflare Free Plan operational limits, see `docs/D1_BACKUP_RECOVERY.md`.
 
 ## Why "Waddle"
 

@@ -1,4 +1,5 @@
-import { nextDueDate } from './repeat';
+import { nextOccurrence } from './repeat';
+import { validatePushEndpoint, validatePushKeys } from './push-validation';
 
 export class NotFoundError extends Error {}
 
@@ -91,6 +92,7 @@ async function assertEligibleParent(db: D1Database, userId: number, parentProjec
 // Like the other one-level checks, this exists because SQLite can't express
 // "no grandchildren" as a table constraint.
 export class ValidationError extends Error {}
+export class ConflictError extends Error {}
 
 export async function setProjectParent(
   db: D1Database, userId: number, projectId: number, parentProjectId: number | null,
@@ -430,41 +432,47 @@ export async function toggleTaskDone(
   return setTaskDone(db, userId, taskId, task.done_at === null);
 }
 
-// Sets an explicit state. The check and the write are one UPDATE, so of two
-// simultaneous requests only one changes the row (and spawns a repeat).
+// Sets an explicit state. The guarded update and next-occurrence insert are
+// one D1 batch (a single SQLite transaction). SQLite's changes() gates the
+// insert on the update having changed a row, so retries and simultaneous
+// requests can only spawn one occurrence.
 export async function setTaskDone(
   db: D1Database, userId: number, taskId: number, markingDone: boolean,
 ): Promise<{ changed: boolean; nextOccurrenceCreated: boolean }> {
-  const task = await db.prepare(
-    `UPDATE tasks SET done_at = ?, updated_at = datetime('now')
-     WHERE id = ? AND user_id = ? AND (done_at IS NULL) = ? RETURNING *`,
-  ).bind(markingDone ? new Date().toISOString() : null, taskId, userId, markingDone ? 1 : 0).first<Task>();
-  if (!task) {
-    const exists = await db.prepare('SELECT 1 FROM tasks WHERE id = ? AND user_id = ?').bind(taskId, userId).first();
-    if (!exists) throw new NotFoundError('Task not found');
-    return { changed: false, nextOccurrenceCreated: false };
+  const task = await db.prepare('SELECT * FROM tasks WHERE id = ? AND user_id = ?')
+    .bind(taskId, userId).first<Task>();
+  if (!task) throw new NotFoundError('Task not found');
+
+  const guardedDoneAt = markingDone ? new Date().toISOString() : null;
+  const guardedUpdate = db.prepare(`UPDATE tasks SET done_at = ?, updated_at = datetime('now')
+                                    WHERE id = ? AND user_id = ? AND (done_at IS NULL) = ?`)
+    .bind(guardedDoneAt, taskId, userId, markingDone ? 1 : 0);
+
+  if (!markingDone || !task.repeat_rule || !task.due_date) {
+    const results = await db.batch([guardedUpdate]);
+    return { changed: results[0].meta.changes === 1, nextOccurrenceCreated: false };
   }
 
-  // Completing a repeating task spawns its next occurrence as an ordinary
-  // new task with the same rule copied onto it — no separate series to
-  // track. A repeat rule with no due date has nothing to roll forward from,
-  // so it just completes like a normal task instead.
-  if (markingDone && task.repeat_rule && task.due_date) {
-    await createTask(db, userId, {
-      projectId: task.project_id,
-      sectionId: task.section_id,
-      parentTaskId: task.parent_task_id,
-      title: task.title,
-      description: task.description,
-      href: task.href,
-      dueDate: nextDueDate(task.due_date, task.repeat_rule),
-      dueTime: task.due_time,
-      priority: task.priority,
-      repeatRule: task.repeat_rule,
-    });
-    return { changed: true, nextOccurrenceCreated: true };
+  const next = nextOccurrence(task.due_date, task.repeat_rule);
+  const insertOccurrence = db.prepare(
+    `INSERT INTO tasks (user_id, project_id, section_id, parent_task_id, title, description, href, due_date, due_time, priority, repeat_rule, position)
+     SELECT user_id, project_id, section_id, parent_task_id, title, description, href, ?, due_time, priority, ?,
+            (SELECT COALESCE(MAX(position), 0) + 1 FROM tasks WHERE project_id = ? AND section_id IS ? AND user_id = ?)
+     FROM tasks WHERE changes() > 0 AND id = ? AND user_id = ?
+       AND done_at IS NOT NULL AND repeat_rule IS NOT NULL AND due_date IS NOT NULL`,
+  ).bind(next.dueDate, next.repeatRule, task.project_id, task.section_id, userId, taskId, userId);
+
+  let results;
+  try {
+    results = await db.batch([guardedUpdate, insertOccurrence]);
+  } catch (error) {
+    await db.prepare(`UPDATE tasks SET done_at = NULL
+                      WHERE id = ? AND user_id = ? AND done_at = ?`)
+      .bind(taskId, userId, guardedDoneAt).run();
+    throw error;
   }
-  return { changed: true, nextOccurrenceCreated: false };
+  if (results[0].meta.changes === 0) return { changed: false, nextOccurrenceCreated: false };
+  return { changed: true, nextOccurrenceCreated: results[1].meta.changes === 1 };
 }
 
 export async function deleteTask(db: D1Database, userId: number, taskId: number): Promise<void> {
@@ -510,10 +518,19 @@ export async function reorderTasks(
 export async function savePushSubscription(
   db: D1Database, userId: number, endpoint: string, p256dh: string, auth: string,
 ): Promise<void> {
-  await db.prepare(
-    `INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth) VALUES (?, ?, ?, ?)
-     ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth`,
-  ).bind(userId, endpoint, p256dh, auth).run();
+  if (!validatePushEndpoint(endpoint) || !validatePushKeys(p256dh, auth)) {
+    throw new ValidationError('Invalid push subscription');
+  }
+  const result = await db.prepare(
+    `INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth)
+     SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM push_subscriptions WHERE endpoint = ?)`,
+  ).bind(userId, endpoint, p256dh, auth, endpoint).run();
+  if (result.meta?.changes > 0) return;
+
+  const updated = await db.prepare(
+    `UPDATE push_subscriptions SET p256dh = ?, auth = ? WHERE endpoint = ? AND user_id = ?`,
+  ).bind(p256dh, auth, endpoint, userId).run();
+  if (updated.meta?.changes === 0) throw new ConflictError('Push subscription belongs to another user');
 }
 
 export async function deletePushSubscription(db: D1Database, userId: number, endpoint: string): Promise<void> {
@@ -533,13 +550,14 @@ export interface DueTaskNotification extends Task {
   auth: string;
 }
 
-// Cross-user (the sweep runs once for everyone, not per-request) — a task
-// with a due_time that has arrived or passed today, not yet notified, not
-// done, joined with every push subscription its owner has (so a task with
-// two subscribed devices yields two rows, one push each). A task with no
-// due_time never matches — there's nothing to compare "now" against.
+// Cross-user (the sweep runs once for everyone, not per-request) — overdue
+// and current due tasks with a due_time that has arrived, not yet notified,
+// not done, joined with every push subscription its owner has (so a task
+// with two subscribed devices yields two rows, one push each). A task with
+// no due_time never matches — there's nothing to compare "now" against.
+// Ordered oldest-first and bounded so a cron tick does unbounded work.
 export async function listTasksDueForNotification(
-  db: D1Database, todayISO: string, nowHHMM: string,
+  db: D1Database, todayISO: string, nowHHMM: string, limit = 100,
 ): Promise<DueTaskNotification[]> {
   const { results } = await db.prepare(
     `SELECT tasks.*, push_subscriptions.endpoint, push_subscriptions.p256dh, push_subscriptions.auth
@@ -547,13 +565,23 @@ export async function listTasksDueForNotification(
      JOIN push_subscriptions ON push_subscriptions.user_id = tasks.user_id
      WHERE tasks.done_at IS NULL
        AND tasks.notified_at IS NULL
-       AND tasks.due_date = ?
+       AND tasks.due_date <= ?
        AND tasks.due_time IS NOT NULL
-       AND tasks.due_time <= ?`,
-  ).bind(todayISO, nowHHMM).all<DueTaskNotification>();
+       AND (tasks.due_date < ? OR tasks.due_time <= ?)
+     ORDER BY tasks.due_date ASC, tasks.due_time ASC, tasks.id ASC, push_subscriptions.id ASC
+     LIMIT ?`,
+  ).bind(todayISO, todayISO, nowHHMM, Math.max(1, Math.floor(limit))).all<DueTaskNotification>();
   return results;
 }
 
 export async function markTaskNotified(db: D1Database, taskId: number): Promise<void> {
-  await db.prepare(`UPDATE tasks SET notified_at = datetime('now') WHERE id = ?`).bind(taskId).run();
+  await db.prepare(
+    `UPDATE tasks SET notified_at = datetime('now') WHERE id = ? AND notified_at IS NULL AND done_at IS NULL`,
+  ).bind(taskId).run();
+}
+
+export async function markTaskNotificationFailed(db: D1Database, taskId: number): Promise<void> {
+  await db.prepare(
+    `UPDATE tasks SET notified_at = datetime('now') WHERE id = ? AND notified_at IS NULL AND done_at IS NULL`,
+  ).bind(taskId).run();
 }
