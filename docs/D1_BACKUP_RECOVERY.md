@@ -5,6 +5,9 @@
 This runbook covers the five application tables in the Waddle D1 database:
 `users`, `projects`, `sections`, `tasks`, and `push_subscriptions`.
 Migrations are tracked separately in `d1_migrations` and shipped in `migrations/`.
+Migration `0009_add_user_session_version.sql` adds
+`users.session_version INTEGER NOT NULL DEFAULT 1` for per-user session
+revocation; pre-0009 dumps omit this column and its migration row.
 Browser sessions are signed JWT cookies (`JWT_SECRET`); MCP OAuth sessions live in `OAUTH_KV`, and push-notification delivery/retry state lives in `NOTIFICATION_STATE`.
 Restoring D1 does **not** restore KV, JWT secrets, or GitHub OAuth credentials.
 
@@ -40,7 +43,9 @@ All commands use Wrangler CLI and never embed secrets in shell arguments.
 3. Store the dump outside the Git repository with restricted permissions. It contains
    user email addresses, task contents, and Web Push subscription material.
 4. Verify the dump has the `PRAGMA defer_foreign_keys=TRUE;` header and all five
-   `CREATE TABLE` statements. The utility validates this automatically.
+   `CREATE TABLE` statements. The utility validates this automatically. Dumps
+   created on migration 0009 or later include `users.session_version` and the
+   `0009_add_user_session_version.sql` row in `d1_migrations`.
 
 ## Restore verification (disposable local D1)
 
@@ -53,10 +58,25 @@ npm run db:backup:roundtrip
 ```
 
 The command seeds a sample user, two projects, a section, parent/child tasks with
-recurrence and notification fields, and a push subscription; exports via
+recurrence and notification fields, two distinct `users.session_version` values,
+and a push subscription; exports via
 `wrangler d1 export`; drops and recreates the tables in a separate disposable
 local D1; applies the dump with `wrangler d1 execute --file`; and compares JSON
 row snapshots for all five tables.
+
+### Restoring pre-0009 dumps into 0009 schema
+
+Local restores automatically detect a missing `users.session_version` column or
+missing `0009_add_user_session_version.sql` migration row, and apply outstanding
+schema upgrades after loading the dump. The upgrade adds the column with
+`DEFAULT 1` and records the migration row. Existing users receive
+`session_version = 1` by the column default, so their current JWT cookies are
+revoked once and must sign in again.
+
+For a remote restore of a pre-0009 dump, the restore script applies the same
+0009 upgrade automatically; verify `users.session_version` and the
+`0009_add_user_session_version.sql` row in `d1_migrations` before deploying
+auth-hardened code.
 
 ## Restore procedure (remote target: explicit approval required)
 
@@ -144,6 +164,6 @@ Redirect URIs are derived from the request origin (`${origin}/api/auth/callback/
 - D1 row reads, writes, and storage quotas are shared account-wide across all D1 databases. Full remote exports consume row reads; keep backups periodic and retain a small rolling set.
 - KV reads/writes and storage are shared account-wide. The 5-minute notification sweep performs per-row `delivery:` KV get/put plus D1 updates; with `LIMIT 100` per tick, worst case is roughly 100 KV reads/writes per cron invocation. Watch for sustained `state_unavailable`, `delivery_commit_failed`, or high `failed` counts in structured JSON logs (no dedicated alert exists yet).
 - Free Plan includes one `*/5 * * * *` Cron Trigger on the deployed Worker; the 15-minute uptime ping borrows this trigger, so avoid adding extra cron schedules.
-- Run large exports/restores via Wrangler CLI, not inside Worker requests. A `wrangler d1 execute --file` restore may execute multiple statements in one call; very large dumps may need splitting or a quiet window. D1 migrations are append-only and must not be reordered; restoring an older schema into a newer Worker requires reconciling `d1_migrations` and applying missing migrations in order.
+- Run large exports/restores via Wrangler CLI, not inside Worker requests. A `wrangler d1 execute --file` restore may execute multiple statements in one call; very large dumps may need splitting or a quiet window. D1 migrations are append-only and must not be reordered; restoring a pre-0009 dump into a newer Worker requires applying `0009_add_user_session_version.sql` after the dump. The restore script applies this additive upgrade automatically in both local and remote modes; otherwise reconcile `d1_migrations` and apply missing migrations in order.
 - Secrets (`JWT_SECRET`, `AUTH_GITHUB_ID`, `AUTH_GITHUB_SECRET`, `ALLOWED_EMAILS`) must be re-provisioned with `wrangler secret put` when recreating the Worker; they are never included in SQL dumps.
 - Backup SQL dumps contain email addresses, task contents, and Web Push keys; store them outside Git with restricted permissions.
