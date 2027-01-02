@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { createExecutionContext, env } from 'cloudflare:test';
 import { withOAuth } from '../src/lib/oauth';
 import { completeOAuthLogin, signJWT } from '../src/utils/auth';
@@ -11,6 +11,14 @@ const redirectUri = 'https://claude.ai/api/mcp/auth_callback';
 function send(path: string, init?: RequestInit) {
   return withOAuth(new Request(origin + path, init), env, createExecutionContext(), () => new Response('app'));
 }
+
+const initialAllowedEmails = env.ALLOWED_EMAILS;
+const initialMcpUserEmail = env.MCP_USER_EMAIL;
+
+afterEach(() => {
+  (env as any).ALLOWED_EMAILS = initialAllowedEmails;
+  (env as any).MCP_USER_EMAIL = initialMcpUserEmail;
+});
 
 const form = (body: Record<string, string>, cookie = '') => ({
   method: 'POST',
@@ -157,5 +165,60 @@ describe('OAuth for /api/mcp', () => {
     await provisionUser(env.DB, 'owner@example.com', null);
     const projects = await tool('test-mcp-token', 'list_projects');
     expect(projects[0].name).toBe('Inbox');
+  });
+
+  it('rejects MCP_TOKEN when MCP_USER_EMAIL is removed from ALLOWED_EMAILS', async () => {
+    await provisionUser(env.DB, 'owner@example.com', null);
+    (env as any).ALLOWED_EMAILS = 'sam@example.com, oauth@example.com';
+    const res = await rpc('test-mcp-token', 'tools/list');
+    expect(res.status).toBe(401);
+    (env as any).MCP_USER_EMAIL = 'not-allowed@example.com';
+    expect((await rpc('test-mcp-token', 'tools/list')).status).toBe(401);
+  });
+
+  it('fails closed when ALLOWED_EMAILS is missing or empty for MCP static token and OAuth grants', async () => {
+    await provisionUser(env.DB, 'owner@example.com', null);
+    const user = await provisionUser(env.DB, 'oauth@example.com', null);
+    const session = `auth-token=${await signJWT({ sub: String(user.id), email: user.email, sv: user.session_version }, env.JWT_SECRET)}`;
+    const { path, clientId, verifier } = await authorizePath();
+
+    for (const allowed of [undefined, '', '  ,  ']) {
+      (env as any).ALLOWED_EMAILS = allowed;
+      expect((await rpc('test-mcp-token', 'tools/list')).status).toBe(401);
+      expect((await send(path, { headers: { cookie: session } })).status).toBe(302);
+      expect((await send(path, { headers: { cookie: session } })).headers.get('location')).toBe('/login');
+    }
+    expect(clientId).toBeTruthy();
+    expect(verifier).toBeTruthy();
+  });
+
+  it('rejects OAuth consent and existing grants after the user is removed from ALLOWED_EMAILS', async () => {
+    const user = await provisionUser(env.DB, 'oauth@example.com', null);
+    const session = `auth-token=${await signJWT({ sub: String(user.id), email: user.email, sv: user.session_version }, env.JWT_SECRET)}`;
+    const { path, clientId, verifier } = await authorizePath();
+    const consent = await send(path, { headers: { cookie: session } });
+    const handle = (await consent.text()).match(/name="handle" value="([^"]+)"/)![1];
+    const binding = consent.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
+    const approved = await send('/authorize', form({ handle, decision: 'approve' }, `${session}; ${binding}`));
+    const code = new URL(approved.headers.get('location')!).searchParams.get('code')!;
+    const tokenRes = await send('/oauth/token', form({
+      grant_type: 'authorization_code', code, client_id: clientId, redirect_uri: redirectUri, code_verifier: verifier,
+    }));
+    const { access_token, refresh_token } = await tokenRes.json() as any;
+    expect((await rpc(access_token, 'tools/list')).status).toBe(200);
+
+    (env as any).ALLOWED_EMAILS = 'owner@example.com';
+    expect((await rpc(access_token, 'tools/list')).status).toBe(403);
+    const blockedConsent = await send(path, { headers: { cookie: session } });
+    expect(blockedConsent.status).toBe(302);
+    expect(blockedConsent.headers.get('location')).toBe('/login');
+    const blockedApprove = await send('/authorize', form({ handle, decision: 'approve' }, `${session}; ${binding}`));
+    expect(blockedApprove.status).toBe(401);
+    const blockedRefresh = await send('/oauth/token', form({
+      grant_type: 'refresh_token', refresh_token,
+      client_id: clientId, redirect_uri: redirectUri, code_verifier: verifier,
+    }));
+    expect(blockedRefresh.status).toBe(400);
+    expect((await blockedRefresh.json() as any).error).toBe('invalid_grant');
   });
 });
