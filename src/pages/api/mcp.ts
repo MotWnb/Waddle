@@ -2,7 +2,7 @@ import type { APIRoute } from 'astro';
 import { env } from 'cloudflare:workers';
 import { getUserByEmail, type User } from '../../lib/users';
 import { mcpPreflight, serveMcp } from '../../lib/mcp';
-import { timingSafeEqual } from '../../utils/auth';
+import { isAllowedEmail, timingSafeEqual } from '../../utils/auth';
 
 // The route for deployments without OAuth (no OAUTH_KV binding); with it,
 // lib/oauth.ts answers /api/mcp before Astro sees the request.
@@ -10,7 +10,8 @@ import { timingSafeEqual } from '../../utils/auth';
 async function authenticate(request: Request): Promise<User | null> {
   const header = request.headers.get('authorization') ?? '';
   const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
-  if (!token || !timingSafeEqual(token, env.MCP_TOKEN)) return null;
+  if (!token || !env.MCP_TOKEN || !env.MCP_USER_EMAIL || !timingSafeEqual(token, env.MCP_TOKEN)) return null;
+  if (!isAllowedEmail(env.MCP_USER_EMAIL, env.ALLOWED_EMAILS)) return null;
   return getUserByEmail(env.DB, env.MCP_USER_EMAIL);
 }
 
@@ -24,6 +25,9 @@ export const ALL: APIRoute = async ({ request }) => {
   const user = await authenticate(request);
   if (!user) {
     return new Response('Unauthorized', { status: 401, headers: { 'WWW-Authenticate': 'Bearer' } });
+  }
+  if (!isAllowedEmail(user.email, env.ALLOWED_EMAILS)) {
+    return new Response('Forbidden', { status: 403 });
   }
   return serveMcp(request, user);
 };

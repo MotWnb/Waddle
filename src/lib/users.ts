@@ -3,6 +3,7 @@ export interface User {
   email: string;
   name: string | null;
   created_at: string;
+  session_version: number;
 }
 
 // Unlike provisionUser, never creates one — for callers (like MCP auth) that
@@ -10,7 +11,7 @@ export interface User {
 // arbitrary email.
 export async function getUserByEmail(db: D1Database, email: string): Promise<User | null> {
   const normalizedEmail = email.trim().toLowerCase();
-  const user = await db.prepare('SELECT id, email, name, created_at FROM users WHERE email = ?')
+  const user = await db.prepare('SELECT id, email, name, created_at, session_version FROM users WHERE email = ?')
     .bind(normalizedEmail).first<User>();
   return user ?? null;
 }
@@ -22,7 +23,7 @@ export async function provisionUser(db: D1Database, email: string, name: string 
      ON CONFLICT(email) DO UPDATE SET name = excluded.name`,
   ).bind(normalizedEmail, name).run();
 
-  const user = await db.prepare('SELECT id, email, name, created_at FROM users WHERE email = ?')
+  const user = await db.prepare('SELECT id, email, name, created_at, session_version FROM users WHERE email = ?')
     .bind(normalizedEmail).first<User>();
   if (!user) throw new Error('Failed to provision user');
 
