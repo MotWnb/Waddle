@@ -1,4 +1,5 @@
 import { buildPushPayload, type PushMessage, type PushSubscription, type VapidKeys } from '@block65/webcrypto-web-push';
+import { validatePushEndpoint, validatePushKeys } from './push-validation';
 
 export interface PushEnv {
   VAPID_PUBLIC_KEY: string;
@@ -22,6 +23,9 @@ export interface SendPushResult {
 export async function sendPush(
   env: PushEnv, subscription: StoredSubscription, message: PushMessage,
 ): Promise<SendPushResult> {
+  if (!validatePushEndpoint(subscription.endpoint) || !validatePushKeys(subscription.p256dh, subscription.auth)) {
+    return { ok: false, expired: false };
+  }
   const vapid: VapidKeys = {
     subject: env.VAPID_SUBJECT,
     publicKey: env.VAPID_PUBLIC_KEY,
@@ -33,7 +37,7 @@ export async function sendPush(
     keys: { p256dh: subscription.p256dh, auth: subscription.auth },
   };
   const payload = await buildPushPayload(message, pushSubscription, vapid);
-  const res = await fetch(subscription.endpoint, payload);
+  const res = await fetch(subscription.endpoint, { ...payload, redirect: 'error' });
   if (res.status === 404 || res.status === 410) return { ok: false, expired: true };
   return { ok: res.ok, expired: false };
 }

@@ -351,11 +351,14 @@ describe('listOpenDatedTasks', () => {
 });
 
 describe('push notifications', () => {
+  const validP256dh = 'BAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc';
+  const validAuth = 'CQkJCQkJCQkJCQkJCQkJCQ';
+
   it('savePushSubscription upserts on endpoint, listTasksDueForNotification joins subscriptions, markTaskNotified excludes it after', async () => {
-    await db.savePushSubscription(env.DB, userId, 'https://push.example/abc', 'p256dh-key', 'auth-key');
+    await db.savePushSubscription(env.DB, userId, 'https://push.example/abc', validP256dh, validAuth);
     // Re-subscribing the same endpoint (e.g. the browser handing back the
     // same one) updates in place rather than erroring on the unique index.
-    await db.savePushSubscription(env.DB, userId, 'https://push.example/abc', 'p256dh-key-2', 'auth-key-2');
+    await db.savePushSubscription(env.DB, userId, 'https://push.example/abc', validP256dh, validAuth);
 
     const due = await db.createTask(env.DB, userId, {
       projectId, title: 'Standup', dueDate: '2026-03-10', dueTime: '09:00',
@@ -366,7 +369,7 @@ describe('push notifications', () => {
     const notifications = await db.listTasksDueForNotification(env.DB, '2026-03-10', '09:05');
     expect(notifications).toHaveLength(1);
     expect(notifications[0].id).toBe(due.id);
-    expect(notifications[0].p256dh).toBe('p256dh-key-2');
+    expect(notifications[0].p256dh).toBe(validP256dh);
 
     await db.markTaskNotified(env.DB, due.id);
     const afterNotified = await db.listTasksDueForNotification(env.DB, '2026-03-10', '09:05');
@@ -374,7 +377,7 @@ describe('push notifications', () => {
   });
 
   it('rescheduling a notified task\'s due date/time clears notified_at so it can fire again', async () => {
-    await db.savePushSubscription(env.DB, userId, 'https://push.example/xyz', 'p', 'a');
+    await db.savePushSubscription(env.DB, userId, 'https://push.example/xyz', validP256dh, validAuth);
     const task = await db.createTask(env.DB, userId, {
       projectId, title: 'Reschedule me', dueDate: '2026-03-10', dueTime: '09:00',
     });
@@ -386,12 +389,47 @@ describe('push notifications', () => {
   });
 
   it('deletePushSubscription removes only that user\'s subscription', async () => {
-    await db.savePushSubscription(env.DB, userId, 'https://push.example/mine', 'p', 'a');
-    await db.savePushSubscription(env.DB, otherUserId, 'https://push.example/theirs', 'p', 'a');
+    await db.savePushSubscription(env.DB, userId, 'https://push.example/mine', validP256dh, validAuth);
+    await db.savePushSubscription(env.DB, otherUserId, 'https://push.example/theirs', validP256dh, validAuth);
     await db.deletePushSubscription(env.DB, userId, 'https://push.example/theirs');
 
     await db.createTask(env.DB, userId, { projectId, title: 'Mine', dueDate: '2026-03-10', dueTime: '09:00' });
     const notifications = await db.listTasksDueForNotification(env.DB, '2026-03-10', '09:05');
     expect(notifications.map((n) => n.endpoint)).toEqual(['https://push.example/mine']);
+  });
+
+  it('rejects cross-user endpoint reuse without reassigning ownership', async () => {
+    await db.savePushSubscription(env.DB, userId, 'https://push.example/shared', validP256dh, validAuth);
+    await expect(
+      db.savePushSubscription(env.DB, otherUserId, 'https://push.example/shared', validP256dh, validAuth),
+    ).rejects.toThrow(db.ConflictError);
+
+    const row = await env.DB.prepare('SELECT user_id FROM push_subscriptions WHERE endpoint = ?')
+      .bind('https://push.example/shared').first<{ user_id: number }>();
+    expect(row?.user_id).toBe(userId);
+  });
+
+  it('allows the owner to re-subscribe the same endpoint', async () => {
+    await db.savePushSubscription(env.DB, userId, 'https://push.example/owner', validP256dh, validAuth);
+    await expect(
+      db.savePushSubscription(env.DB, userId, 'https://push.example/owner', validP256dh, validAuth),
+    ).resolves.toBeUndefined();
+
+    const row = await env.DB.prepare('SELECT user_id FROM push_subscriptions WHERE endpoint = ?')
+      .bind('https://push.example/owner').first<{ user_id: number }>();
+    expect(row?.user_id).toBe(userId);
+  });
+
+  it('rejects unsafe endpoints and malformed keys at the persistence layer', async () => {
+    await expect(
+      db.savePushSubscription(env.DB, userId, 'http://169.254.169.254/latest/meta-data/', validP256dh, validAuth),
+    ).rejects.toThrow(db.ValidationError);
+    await expect(
+      db.savePushSubscription(env.DB, userId, 'https://push.example/bad-keys', 'p', 'a'),
+    ).rejects.toThrow(db.ValidationError);
+
+    const row = await env.DB.prepare('SELECT COUNT(*) AS count FROM push_subscriptions WHERE user_id = ?')
+      .bind(userId).first<{ count: number }>();
+    expect(row?.count).toBe(0);
   });
 });
