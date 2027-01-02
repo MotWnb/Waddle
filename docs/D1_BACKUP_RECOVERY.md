@@ -5,11 +5,7 @@
 This runbook covers the five application tables in the Waddle D1 database:
 `users`, `projects`, `sections`, `tasks`, and `push_subscriptions`.
 Migrations are tracked separately in `d1_migrations` and shipped in `migrations/`.
-<<<<<<< HEAD
 Browser sessions are signed JWT cookies (`JWT_SECRET`); MCP OAuth sessions live in `OAUTH_KV`, and push-notification delivery/retry state lives in `NOTIFICATION_STATE`.
-=======
-Browser sessions are signed JWT cookies (`JWT_SECRET`); MCP OAuth sessions live in `OAUTH_KV`, and push-notification delivery/retry state lives in `NOTIFICATION_STATE`.
->>>>>>> fc24871 (docs: document notification state KV and operations runbook)
 Restoring D1 does **not** restore KV, JWT secrets, or GitHub OAuth credentials.
 
 All commands use Wrangler CLI and never embed secrets in shell arguments.
@@ -26,7 +22,7 @@ All commands use Wrangler CLI and never embed secrets in shell arguments.
 1. Generate a fresh random token (`openssl rand -hex 32`) for the single user and replace only that user's `<email>:<userToken>` entry in `DASH_USER_TOKEN`; keep all other entries unchanged.
 2. Push the updated secret: `npx wrangler secret put DASH_USER_TOKEN`.
 3. Update that dashboard client's `X-Dash-User-Token` header; old headers now fail with 401/403 and cannot read or mutate tasks.
-4. Verify `/api/today` with the new header and verify a second user's old header still works. If rotating `DASH_TOKEN` too, update every dashboard client and `DASH_UPTIME_URL` consumer in the same window.
+4. Verify `/api/today` with the new header and verify a second user's old header still works. If rotating `DASH_TOKEN`, update every dashboard client; `DASH_UPTIME_URL` uses `UPTIME_PING_TOKEN` instead and is unaffected.
 
 ## Backup (remote production)
 
@@ -93,24 +89,6 @@ and explicit approval before proceeding.
 5. Only after a successful dry run, point the deployment's `wrangler.toml` to the
    verified database, redeploy the Worker, and re-test `/health`, login, and MCP.
 
-## Cloudflare Free Plan operational limits
-
-- Free Plan D1 is shared with other D1 databases in the account; daily row reads,
-  writes, and storage quotas apply account-wide. Avoid frequent full exports on
-  a tight quota.
-- `wrangler d1 export --remote` reads the entire database and can consume row
-  reads. Keep backups periodic and retain only a small rolling set.
-- Free Plan Workers have a 10 ms CPU limit for SSR requests. Large restore
-  operations should run via Wrangler CLI, not inside a Worker request.
-- A restore via `wrangler d1 execute --file` may execute multiple statements in
-  one call; very large dumps may need to be split or run during a quiet window.
-- D1 migrations are append-only and must not be reordered. Restoring a dump from
-  an older schema into a newer Worker requires reconciling `d1_migrations` and
-  applying missing migrations in order.
-- Secrets (`JWT_SECRET`, `AUTH_GITHUB_ID`, `AUTH_GITHUB_SECRET`, `ALLOWED_EMAILS`)
-  must be re-provisioned with `wrangler secret put` if recreating the Worker;
-  they are never included in SQL dumps.
-
 ## Recovery checklist
 
 - [ ] Confirm the failure scope (D1 data, Worker deployment, KV, or secrets).
@@ -120,8 +98,6 @@ and explicit approval before proceeding.
 - [ ] Confirm `wrangler.toml` points to the intended D1 and KV resources.
 - [ ] Redeploy and verify `/health`, GitHub sign-in, D1 reads/writes, and MCP.
 - [ ] Record the incident, dump timestamp, and restored database ID without secrets.
-<<<<<<< HEAD
-=======
 
 ## KV backup and rebuild
 
@@ -168,5 +144,6 @@ Redirect URIs are derived from the request origin (`${origin}/api/auth/callback/
 - D1 row reads, writes, and storage quotas are shared account-wide across all D1 databases. Full remote exports consume row reads; keep backups periodic and retain a small rolling set.
 - KV reads/writes and storage are shared account-wide. The 5-minute notification sweep performs per-row `delivery:` KV get/put plus D1 updates; with `LIMIT 100` per tick, worst case is roughly 100 KV reads/writes per cron invocation. Watch for sustained `state_unavailable`, `delivery_commit_failed`, or high `failed` counts in structured JSON logs (no dedicated alert exists yet).
 - Free Plan includes one `*/5 * * * *` Cron Trigger on the deployed Worker; the 15-minute uptime ping borrows this trigger, so avoid adding extra cron schedules.
-- Run large exports/restores via Wrangler CLI, not inside Worker requests. Very large dumps may need splitting or a quiet window. D1 migrations are append-only and must not be reordered.
+- Run large exports/restores via Wrangler CLI, not inside Worker requests. A `wrangler d1 execute --file` restore may execute multiple statements in one call; very large dumps may need splitting or a quiet window. D1 migrations are append-only and must not be reordered; restoring an older schema into a newer Worker requires reconciling `d1_migrations` and applying missing migrations in order.
+- Secrets (`JWT_SECRET`, `AUTH_GITHUB_ID`, `AUTH_GITHUB_SECRET`, `ALLOWED_EMAILS`) must be re-provisioned with `wrangler secret put` when recreating the Worker; they are never included in SQL dumps.
 - Backup SQL dumps contain email addresses, task contents, and Web Push keys; store them outside Git with restricted permissions.
