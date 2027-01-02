@@ -123,11 +123,11 @@ All secrets are set with `npx wrangler secret put <NAME>` from a local ignored f
 
 ### `ALLOWED_EMAILS` containment and removal
 
-`ALLOWED_EMAILS` is a comma-separated exact email allowlist enforced at each OAuth callback; missing or empty fails closed. To remove or contain an account:
+`ALLOWED_EMAILS` is a comma-separated exact email allowlist enforced at each OAuth callback and re-checked on authenticated requests; missing or empty fails closed. To remove or contain an account:
 
 1. Remove the address from `ALLOWED_EMAILS` and `wrangler secret put ALLOWED_EMAILS`.
-2. Revoke remaining live access: rotate `JWT_SECRET` (invalidates existing browser cookies), remove/replace that user's `<email>:<userToken>` entry from `DASH_USER_TOKEN`, and remove/revoke MCP grants for that user from `OAUTH_KV` or rotate `MCP_TOKEN` / `MCP_USER_EMAIL`.
-3. Note the known limitation: until step 2 is complete, a copied `auth-token` JWT remains valid for up to 7 days because sessions are stateless and middleware does not re-check `ALLOWED_EMAILS` per request.
+2. Revoke remaining live access: increment `users.session_version` for the affected user (or rotate `JWT_SECRET` to invalidate all sessions), remove/replace that user's `<email>:<userToken>` entry from `DASH_USER_TOKEN`, and remove/revoke MCP grants for that user from `OAUTH_KV` or rotate `MCP_TOKEN` / `MCP_USER_EMAIL`.
+3. Removing the email from `ALLOWED_EMAILS` blocks existing browser/MCP sessions immediately on their next authenticated request; incrementing `session_version` invalidates those sessions at the database level as well.
 4. Verify sign-in succeeds for remaining allowlisted emails and fails with `/auth/error?reason=domain` for the removed address.
 
 ### GitHub OAuth callback changes
