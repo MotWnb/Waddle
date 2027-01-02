@@ -143,11 +143,11 @@ export function validateDump(dump, { requireData = false } = {}) {
   }
 }
 
-export function hasSessionVersionSchema(dump) {
+export function sessionVersionSchemaState(dump) {
   const usersTable = dump.match(/CREATE TABLE users \(([\s\S]*?)\);/i)?.[1] ?? '';
   const hasColumn = /\bsession_version\b/i.test(usersTable);
   const hasMigration = /'0009_add_user_session_version\.sql'/i.test(dump);
-  return hasColumn && hasMigration;
+  return { hasColumn, hasMigration };
 }
 
 function performExport(options, repoRoot, target) {
@@ -216,14 +216,17 @@ export function restoreDump(options, repoRoot) {
     ],
     target.cwd,
   );
-  if (!hasSessionVersionSchema(dump)) {
+  const { hasColumn, hasMigration } = sessionVersionSchemaState(dump);
+  if (!hasColumn || !hasMigration) {
     const upgrade = join(target.cwd, 'upgrade-0009.sql');
     writeFileSync(
       upgrade,
       [
-        'ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1;',
-        "INSERT OR IGNORE INTO d1_migrations (name, applied_at) VALUES ('0009_add_user_session_version.sql', datetime('now'));",
-      ].join('\n'),
+        ...(hasColumn ? [] : ['ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1;']),
+        ...(hasMigration
+          ? []
+          : ["INSERT OR IGNORE INTO d1_migrations (name, applied_at) VALUES ('0009_add_user_session_version.sql', datetime('now'));"]),
+      ].join('\n') + '\n',
     );
     wrangler(
       ['d1', 'execute', target.database, target.remote ? '--remote' : '--local', '-c', target.config, '--file', upgrade],
