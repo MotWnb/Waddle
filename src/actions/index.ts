@@ -34,6 +34,9 @@ async function wrapNotFound<T>(fn: () => Promise<T>): Promise<T> {
     if (err instanceof db.ValidationError) {
       throw new ActionError({ code: 'BAD_REQUEST', message: err.message });
     }
+    if (err instanceof db.ConflictError) {
+      throw new ActionError({ code: 'CONFLICT', message: err.message });
+    }
     throw err;
   }
 }
@@ -196,7 +199,7 @@ export const server = {
     input: subscribePushSchema,
     handler: async (input, context) => {
       const user = requireUser(context);
-      await db.savePushSubscription(env.DB, user.id, input.endpoint, input.p256dh, input.auth);
+      await wrapNotFound(() => db.savePushSubscription(env.DB, user.id, input.endpoint, input.p256dh, input.auth));
       return { success: true };
     },
   }),
