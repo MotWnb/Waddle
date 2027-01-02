@@ -14,7 +14,7 @@ function send(path: string, init?: RequestInit) {
 
 const form = (body: Record<string, string>, cookie = '') => ({
   method: 'POST',
-  headers: { 'content-type': 'application/x-www-form-urlencoded', cookie },
+  headers: { 'content-type': 'application/x-www-form-urlencoded', cookie, origin },
   body: new URLSearchParams(body).toString(),
 });
 
@@ -38,7 +38,7 @@ async function tool(token: string, name: string, args: object = {}) {
 async function authorizePath() {
   const registered = await send('/oauth/register', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', origin },
     body: JSON.stringify({ client_name: '<b>Claude</b>', redirect_uris: [redirectUri], token_endpoint_auth_method: 'none' }),
   });
   const { client_id } = await registered.json() as any;
@@ -70,18 +70,18 @@ describe('OAuth for /api/mcp', () => {
     const res = await send(path);
     expect(res.headers.get('location')).toBe('/login');
     const returnTo = res.headers.get('set-cookie')!.split(';')[0];
-    const signedIn = await completeOAuthLogin(env.DB, env.JWT_SECRET, 'example.com', origin, { email: 'back@example.com', name: null }, returnTo);
+    const signedIn = await completeOAuthLogin(env.DB, env.JWT_SECRET, env.ALLOWED_EMAILS, origin, { email: 'back@example.com', name: null }, returnTo);
     expect(signedIn.headers.get('location')).toBe(origin + path);
   });
 
   it('ignores a return address that is not the consent page', async () => {
-    const res = await completeOAuthLogin(env.DB, env.JWT_SECRET, 'example.com', origin, { email: 'x@example.com', name: null }, `return-to=${encodeURIComponent('//evil.example')}`);
+    const res = await completeOAuthLogin(env.DB, env.JWT_SECRET, env.ALLOWED_EMAILS, origin, { email: 'owner@example.com', name: null }, `return-to=${encodeURIComponent('//evil.example')}`);
     expect(res.headers.get('location')).toBe(`${origin}/app/today`);
   });
 
   it('gives a client a token for the person who clicked Allow, and only their tasks', async () => {
     const user = await provisionUser(env.DB, 'oauth@example.com', null);
-    const session = `auth-token=${await signJWT({ sub: String(user.id), email: user.email }, env.JWT_SECRET)}`;
+    const session = `auth-token=${await signJWT({ sub: String(user.id), email: user.email, sv: user.session_version }, env.JWT_SECRET)}`;
     const { path, clientId, verifier } = await authorizePath();
 
     const consent = await send(path, { headers: { cookie: session } });
@@ -105,6 +105,44 @@ describe('OAuth for /api/mcp', () => {
 
     await tool(access_token, 'update_task', { taskId: created.id, dueDate: null });
     expect(await db.listOpenDatedTasks(env.DB, user.id)).toEqual([]);
+  });
+
+  it('rejects a cross-origin consent POST (T10)', async () => {
+    const user = await provisionUser(env.DB, 'oauth@example.com', null);
+    const session = `auth-token=${await signJWT({ sub: String(user.id), email: user.email, sv: user.session_version }, env.JWT_SECRET)}`;
+    const { path } = await authorizePath();
+    const consent = await send(path, { headers: { cookie: session } });
+    const html = await consent.text();
+    const handle = html.match(/name="handle" value="([^"]+)"/)![1];
+    const binding = consent.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
+    const body = { handle, decision: 'approve' };
+    const cross = await send('/authorize', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        cookie: `${session}; ${binding}`,
+        origin: 'https://evil.example',
+      },
+      body: new URLSearchParams(body).toString(),
+    });
+    expect(cross.status).toBe(403);
+    expect(await cross.text()).toContain('Cross-origin consent is not allowed');
+  });
+
+  it('requires a valid same-origin Origin header on consent POST', async () => {
+    const user = await provisionUser(env.DB, 'oauth@example.com', null);
+    const session = `auth-token=${await signJWT({ sub: String(user.id), email: user.email, sv: user.session_version }, env.JWT_SECRET)}`;
+    const { path } = await authorizePath();
+    const consent = await send(path, { headers: { cookie: session } });
+    const html = await consent.text();
+    const handle = html.match(/name="handle" value="([^"]+)"/)![1];
+    const binding = consent.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
+    const res = await send('/authorize', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: `${session}; ${binding}` },
+      body: new URLSearchParams({ handle, decision: 'approve' }).toString(),
+    });
+    expect(res.status).toBe(403);
   });
 
   it('marks which tools only read and which destroy', async () => {

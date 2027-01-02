@@ -8,9 +8,13 @@ import {
   clearAuthCookie,
   isAllowedEmail,
   checkOAuthState,
-  completeOAuthLogin, microsoftTenant } from '../src/utils/auth';
+  completeOAuthLogin, microsoftTenant, getValidSession, makeOAuthStateCookie, clearOAuthStateCookie,
+  isAllowedOrigin, hasValidOrigin, oauthStateCookieName } from '../src/utils/auth';
+import { provisionUser } from '../src/lib/users';
+import { POST as signout } from '../src/pages/api/auth/signout';
 
 const SECRET = 'a'.repeat(32);
+const ALLOWED = 'sam@example.com, owner@example.com, session@example.com';
 
 describe('JWT sign/verify', () => {
   it('round-trips a payload', async () => {
@@ -50,6 +54,12 @@ describe('cookie helpers', () => {
     expect(parseCookies(null)).toEqual({});
   });
 
+  it('tolerates malformed percent-encoding without throwing', () => {
+    expect(parseCookies('a=%E0%A4%A; b=2; c=hello%20world')).toEqual({
+      a: '%E0%A4%A', b: '2', c: 'hello world',
+    });
+  });
+
   it('makeAuthCookie sets HttpOnly, SameSite=Lax, Secure, and a 7-day Max-Age', () => {
     const cookie = makeAuthCookie('token123');
     expect(cookie).toContain('auth-token=token123');
@@ -65,16 +75,32 @@ describe('cookie helpers', () => {
 });
 
 describe('isAllowedEmail', () => {
-  it('allows addresses on the configured domain', () => {
-    expect(isAllowedEmail('sam@example.com', 'example.com')).toBe(true);
+  it('allows an exact configured email', () => {
+    expect(isAllowedEmail('sam@example.com', 'sam@example.com')).toBe(true);
   });
 
-  it('is case-insensitive on both the email and the configured domain', () => {
-    expect(isAllowedEmail('Sam@Example.Com', 'EXAMPLE.COM')).toBe(true);
+  it('normalizes whitespace and case on both the email and configured entries', () => {
+    expect(isAllowedEmail('  Sam@Example.Com  ', ' OTHER@example.com , SAM@EXAMPLE.COM ')).toBe(true);
   });
 
-  it('rejects other domains', () => {
-    expect(isAllowedEmail('sam@gmail.com', 'example.com')).toBe(false);
+  it('allows any of multiple configured emails', () => {
+    expect(isAllowedEmail('owner@example.com', 'sam@example.com, owner@example.com')).toBe(true);
+  });
+
+  it('rejects same-domain addresses that are not listed', () => {
+    expect(isAllowedEmail('other@example.com', 'sam@example.com')).toBe(false);
+  });
+
+  it('rejects domain strings and substring matches', () => {
+    for (const configured of ['example.com', '@example.com', 'sam@example.com.evil.com', 'not-sam@example.com']) {
+      expect(isAllowedEmail('sam@example.com', configured)).toBe(false);
+    }
+  });
+
+  it('fails closed on missing or empty config', () => {
+    for (const configured of [undefined, '', '   ', ' , , ']) {
+      expect(isAllowedEmail('sam@example.com', configured)).toBe(false);
+    }
   });
 });
 
@@ -84,14 +110,14 @@ import { vi, afterEach } from 'vitest';
 describe('getGoogleAuthUrl', () => {
   it('builds a Google OAuth consent URL with the given params', () => {
     const url = new URL(getGoogleAuthUrl(
-      'client-id', 'https://todo.example.com/api/auth/callback', 'state-123', 'example.com',
+      'client-id', 'https://todo.example.com/api/auth/callback', 'state-123',
     ));
     expect(url.origin + url.pathname).toBe('https://accounts.google.com/o/oauth2/v2/auth');
     expect(url.searchParams.get('client_id')).toBe('client-id');
     expect(url.searchParams.get('redirect_uri')).toBe('https://todo.example.com/api/auth/callback');
     expect(url.searchParams.get('state')).toBe('state-123');
     expect(url.searchParams.get('scope')).toBe('openid email profile');
-    expect(url.searchParams.get('hd')).toBe('example.com');
+    expect(url.searchParams.get('hd')).toBeNull();
   });
 });
 
@@ -271,25 +297,72 @@ describe('checkOAuthState', () => {
   });
 
   it('returns the code when state matches the cookie', () => {
-    const req = makeRequest('?code=abc&state=xyz', 'oauth-state=xyz');
-    expect(checkOAuthState(req)).toEqual({ code: 'abc' });
+    const req = makeRequest('?code=abc&state=xyz', 'oauth-state-github=xyz');
+    expect(checkOAuthState(req, 'github')).toEqual({ code: 'abc' });
   });
 
   it('returns null when the state does not match the cookie', () => {
-    const req = makeRequest('?code=abc&state=xyz', 'oauth-state=different');
-    expect(checkOAuthState(req)).toBeNull();
+    const req = makeRequest('?code=abc&state=xyz', 'oauth-state-github=different');
+    expect(checkOAuthState(req, 'github')).toBeNull();
   });
 
   it('returns null when code or state is missing', () => {
-    expect(checkOAuthState(makeRequest('?state=xyz', 'oauth-state=xyz'))).toBeNull();
-    expect(checkOAuthState(makeRequest('?code=abc', null))).toBeNull();
+    expect(checkOAuthState(makeRequest('?state=xyz', 'oauth-state-github=xyz'), 'github')).toBeNull();
+    expect(checkOAuthState(makeRequest('?code=abc', null), 'github')).toBeNull();
+  });
+
+  it('rejects a state from another provider (T11)', () => {
+    const req = makeRequest('?code=abc&state=xyz', 'oauth-state-microsoft=xyz');
+    expect(checkOAuthState(req, 'github')).toBeNull();
+    expect(checkOAuthState(req, 'microsoft')).toEqual({ code: 'abc' });
+  });
+
+  it('uses distinct provider-specific cookie names and clears them', () => {
+    expect(oauthStateCookieName('github')).toBe('oauth-state-github');
+    expect(makeOAuthStateCookie('github', 's')).toContain('oauth-state-github=s');
+    expect(clearOAuthStateCookie('github')).toContain('oauth-state-github=;');
+    expect(clearOAuthStateCookie('github')).toContain('Max-Age=0');
+  });
+});
+
+describe('origin validation', () => {
+  it('accepts only the exact same origin', () => {
+    expect(isAllowedOrigin(new Request('https://todo.example.com/api/auth/signout', {
+      headers: { origin: 'https://todo.example.com' },
+    }))).toBe(true);
+    for (const origin of ['https://evil.example', 'https://todo.example.com.evil.example', 'null']) {
+      expect(isAllowedOrigin(new Request('https://todo.example.com/api/auth/signout', {
+        headers: { origin },
+      }))).toBe(false);
+    }
+    expect(isAllowedOrigin(new Request('https://todo.example.com/api/auth/signout'))).toBe(false);
+  });
+
+  it('requires an explicit same-origin signal for action POSTs', () => {
+    const req = (headers: Record<string, string>) => new Request('https://todo.example.com/_actions/x', {
+      method: 'POST', headers,
+    });
+    expect(hasValidOrigin(req({ origin: 'https://todo.example.com' }))).toBe(true);
+    expect(hasValidOrigin(req({ 'sec-fetch-site': 'same-origin' }))).toBe(true);
+    expect(hasValidOrigin(req({}))).toBe(false);
+    expect(hasValidOrigin(req({ 'sec-fetch-site': 'none' }))).toBe(false);
+    expect(hasValidOrigin(req({ 'sec-fetch-site': 'same-site' }))).toBe(false);
+    expect(hasValidOrigin(req({ origin: 'https://todo.example.com', 'sec-fetch-site': 'cross-site' }))).toBe(false);
   });
 });
 
 describe('completeOAuthLogin', () => {
-  it('rejects a profile outside the allowed domain without provisioning a user', async () => {
+  it('rejects a profile outside the exact allowlist without provisioning a user', async () => {
     const res = await completeOAuthLogin(
-      env.DB, 'a'.repeat(32), 'example.com', 'https://todo.example.com', { email: 'sam@gmail.com', name: 'Sam' },
+      env.DB, 'a'.repeat(32), 'sam@example.com', 'https://todo.example.com', { email: 'other@example.com', name: 'Sam' },
+    );
+    expect(res.status).toBe(302);
+    expect(res.headers.get('Location')).toBe('https://todo.example.com/auth/error?reason=domain');
+  });
+
+  it('fails closed when the allowlist is missing', async () => {
+    const res = await completeOAuthLogin(
+      env.DB, 'a'.repeat(32), undefined, 'https://todo.example.com', { email: 'sam@example.com', name: 'Sam' },
     );
     expect(res.status).toBe(302);
     expect(res.headers.get('Location')).toBe('https://todo.example.com/auth/error?reason=domain');
@@ -297,7 +370,7 @@ describe('completeOAuthLogin', () => {
 
   it('provisions the user and returns a signed-in redirect with an auth cookie', async () => {
     const res = await completeOAuthLogin(
-      env.DB, 'a'.repeat(32), 'example.com', 'https://todo.example.com',
+      env.DB, 'a'.repeat(32), ' Sam@Example.com , multiprovider@example.com ', 'https://todo.example.com',
       { email: 'multiprovider@example.com', name: 'Sam' },
     );
     expect(res.status).toBe(302);
@@ -309,6 +382,88 @@ describe('completeOAuthLogin', () => {
     const token = cookie!.match(/auth-token=([^;]+)/)![1];
     const payload = await verifyJWT(token, 'a'.repeat(32));
     expect(payload?.email).toBe('multiprovider@example.com');
+    expect(payload?.sv).toBe(1);
+  });
+
+  it('clears the provider state cookie on success and on domain rejection', async () => {
+    const ok = await completeOAuthLogin(
+      env.DB, 'a'.repeat(32), 'sam@example.com', 'https://todo.example.com',
+      { email: 'sam@example.com', name: 'Sam' }, null, 'github',
+    );
+    expect(ok.headers.getSetCookie().some((c) => c.includes('oauth-state-github=;') && c.includes('Max-Age=0'))).toBe(true);
+    const denied = await completeOAuthLogin(
+      env.DB, 'a'.repeat(32), 'sam@example.com', 'https://todo.example.com',
+      { email: 'other@example.com', name: 'Other' }, null, 'github',
+    );
+    expect(denied.headers.get('Set-Cookie')).toContain('oauth-state-github=;');
+  });
+});
+
+describe('session revocation and allowlist enforcement', () => {
+  async function issueSession(email = 'session@example.com') {
+    const user = await provisionUser(env.DB, email, null);
+    const token = await signJWT({ sub: String(user.id), email: user.email, sv: user.session_version }, env.JWT_SECRET);
+    return { user, token, request: new Request('https://todo.example.com/app/today', { headers: { cookie: makeAuthCookie(token) } }) };
+  }
+
+  it('accepts a token matching the current session_version and allowlist', async () => {
+    const { request } = await issueSession();
+    expect(await getValidSession(request, env.DB, env.JWT_SECRET, ALLOWED)).not.toBeNull();
+  });
+
+  it('accepts a token signed with JWT_SECRET_PREVIOUS during rotation', async () => {
+    const { request } = await issueSession();
+    expect(await getValidSession(request, env.DB, 'b'.repeat(32), ALLOWED, env.JWT_SECRET)).not.toBeNull();
+  });
+
+  it('rejects a legacy token without sv and tokens with a mismatched version', async () => {
+    const { user, token } = await issueSession();
+    const legacy = makeAuthCookie(await signJWT({ sub: String(user.id), email: user.email }, env.JWT_SECRET));
+    const stale = makeAuthCookie(await signJWT({ sub: String(user.id), email: user.email, sv: (user.session_version ?? 1) + 1 }, env.JWT_SECRET));
+    for (const cookie of [legacy, stale]) {
+      const request = new Request('https://todo.example.com/app/today', { headers: { cookie } });
+      expect(await getValidSession(request, env.DB, env.JWT_SECRET, ALLOWED)).toBeNull();
+    }
+    expect(token).toBeTruthy();
+  });
+
+  it('rejects a session when the user is removed from ALLOWED_EMAILS (T9)', async () => {
+    const { request } = await issueSession();
+    expect(await getValidSession(request, env.DB, env.JWT_SECRET, 'other@example.com')).toBeNull();
+    expect(await getValidSession(request, env.DB, env.JWT_SECRET, undefined)).toBeNull();
+  });
+
+  it('invalidates a replayed token after POST /api/auth/signout (T8)', async () => {
+    const { request, token, user } = await issueSession();
+    const res = await (signout as any)({
+      url: new URL('https://todo.example.com/api/auth/signout'),
+      request: new Request('https://todo.example.com/api/auth/signout', {
+        method: 'POST',
+        headers: { cookie: makeAuthCookie(token), origin: 'https://todo.example.com' },
+      }),
+    });
+    expect(res.status).toBe(302);
+    expect(res.headers.get('Set-Cookie')).toContain('Max-Age=0');
+    const updated = await env.DB.prepare('SELECT session_version FROM users WHERE id = ?')
+      .bind(user.id).first<{ session_version: number }>();
+    expect(updated?.session_version).toBe(user.session_version + 1);
+    expect(await getValidSession(request, env.DB, env.JWT_SECRET, ALLOWED)).toBeNull();
+  });
+
+  it('rejects cross-origin signout without incrementing session_version', async () => {
+    const { request, user } = await issueSession();
+    const res = await (signout as any)({
+      url: new URL('https://todo.example.com/api/auth/signout'),
+      request: new Request('https://todo.example.com/api/auth/signout', {
+        method: 'POST',
+        headers: { origin: 'https://evil.example' },
+      }),
+    });
+    expect(res.status).toBe(403);
+    expect(await getValidSession(request, env.DB, env.JWT_SECRET, ALLOWED)).not.toBeNull();
+    const unchanged = await env.DB.prepare('SELECT session_version FROM users WHERE id = ?')
+      .bind(user.id).first<{ session_version: number }>();
+    expect(unchanged?.session_version).toBe(user.session_version);
   });
 });
 

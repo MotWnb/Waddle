@@ -29,6 +29,7 @@ export interface JWTPayload {
   sub: string;
   email: string;
   name?: string | null;
+  sv?: number;
   iat: number;
   exp: number;
 }
@@ -59,7 +60,7 @@ export async function signJWT(
   return `${data}.${base64UrlEncode(new Uint8Array(sig))}`;
 }
 
-export async function verifyJWT(token: string, secret: string): Promise<JWTPayload | null> {
+async function verifyJWTSignature(token: string, secret: string): Promise<JWTPayload | null> {
   try {
     const parts = token.split('.');
     if (parts.length !== 3) return null;
@@ -78,14 +79,91 @@ export async function verifyJWT(token: string, secret: string): Promise<JWTPaylo
   }
 }
 
+export async function verifyJWT(
+  token: string, secret: string, previousSecret?: string,
+): Promise<JWTPayload | null> {
+  return (await verifyJWTSignature(token, secret))
+    ?? (previousSecret ? verifyJWTSignature(token, previousSecret) : null);
+}
+
 export function parseCookies(header: string | null): Record<string, string> {
   if (!header) return {};
   return Object.fromEntries(
     header.split(';').flatMap((part) => {
       const [k, ...v] = part.trim().split('=');
-      return k ? [[k.trim(), decodeURIComponent(v.join('='))]] : [];
+      if (!k) return [];
+      try {
+        return [[k.trim(), decodeURIComponent(v.join('='))]];
+      } catch {
+        return [[k.trim(), v.join('=')]];
+      }
     }),
   );
+}
+
+export function clearOAuthStateCookie(provider: OAuthProvider): string {
+  return `${oauthStateCookieName(provider)}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure`;
+}
+
+export type OAuthProvider = 'google' | 'github' | 'microsoft';
+
+export function oauthStateCookieName(provider: OAuthProvider): string {
+  return `oauth-state-${provider}`;
+}
+
+export function makeOAuthStateCookie(provider: OAuthProvider, state: string): string {
+  return `${oauthStateCookieName(provider)}=${state}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600; Secure`;
+}
+
+export function hasValidOrigin(request: Request): boolean {
+  const url = new URL(request.url);
+  const origin = request.headers.get('origin');
+  const site = request.headers.get('sec-fetch-site');
+  if (site && site !== 'same-origin') return false;
+  if (origin) {
+    try {
+      return new URL(origin).origin === url.origin;
+    } catch {
+      return false;
+    }
+  }
+  return site === 'same-origin';
+}
+
+export function isAllowedOrigin(request: Request): boolean {
+  const origin = request.headers.get('origin');
+  if (!origin) return false;
+  try {
+    return new URL(origin).origin === new URL(request.url).origin;
+  } catch {
+    return false;
+  }
+}
+
+export interface Session {
+  id: number;
+  email: string;
+  name: string | null;
+  sessionVersion: number;
+}
+
+export async function getValidSession(
+  request: Request, db: D1Database, jwtSecret: string, allowedEmails: string | undefined,
+  previousSecret?: string,
+): Promise<Session | null> {
+  const token = parseCookies(request.headers.get('cookie'))['auth-token'];
+  if (!token) return null;
+  const payload = await verifyJWT(token, jwtSecret, previousSecret);
+  if (!payload || !Number.isInteger(payload.sv) || (payload.sv as number) < 1) return null;
+  if (!isAllowedEmail(payload.email, allowedEmails)) return null;
+  const id = Number.parseInt(payload.sub, 10);
+  if (!Number.isInteger(id) || id < 1) return null;
+  const user = await db.prepare('SELECT id, email, name, session_version FROM users WHERE id = ?')
+    .bind(id).first<{ id: number; email: string; name: string | null; session_version: number }>();
+  if (!user || !isAllowedEmail(user.email, allowedEmails)) return null;
+  if (user.email.toLowerCase() !== payload.email.trim().toLowerCase()) return null;
+  if (user.session_version !== payload.sv) return null;
+  return { id: user.id, email: user.email, name: user.name, sessionVersion: user.session_version };
 }
 
 export function makeAuthCookie(token: string): string {
@@ -96,9 +174,6 @@ export function clearAuthCookie(): string {
   return `auth-token=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure`;
 }
 
-// The org's Google Workspace domain (e.g. "example.com", no "@") — set via
-// the ALLOWED_EMAIL_DOMAIN secret, not hardcoded, so this is deployable for
-// any organization without forking the code.
 // Constant-time string compare for bearer tokens (MCP_TOKEN, DASH_TOKEN).
 export function timingSafeEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
@@ -107,13 +182,18 @@ export function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-export function isAllowedEmail(email: string, allowedDomain: string): boolean {
-  const e = email.trim().toLowerCase();
-  return e.endsWith(`@${allowedDomain.trim().toLowerCase()}`);
+export function isAllowedEmail(email: string, allowedEmails: string | undefined): boolean {
+  const normalized = email.trim().toLowerCase();
+  if (!normalized || !allowedEmails) return false;
+  return allowedEmails
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean)
+    .includes(normalized);
 }
 
 export function getGoogleAuthUrl(
-  clientId: string, redirectUri: string, state: string, allowedDomain: string,
+  clientId: string, redirectUri: string, state: string,
 ): string {
   const params = new URLSearchParams({
     client_id: clientId,
@@ -121,10 +201,6 @@ export function getGoogleAuthUrl(
     response_type: 'code',
     scope: 'openid email profile',
     state,
-    // Just a UI hint (pre-fills/restricts the account chooser) — the real
-    // enforcement is isAllowedEmail on the callback, since this can be
-    // bypassed client-side.
-    hd: allowedDomain,
   });
   return `https://accounts.google.com/o/oauth2/v2/auth?${params}`;
 }
@@ -212,8 +288,8 @@ export async function exchangeGitHubCode(
   if (!userRes.ok || !emailsRes.ok) return null;
   const user = (await userRes.json()) as { name: string | null };
   const emails = (await emailsRes.json()) as { email: string; primary: boolean; verified: boolean }[];
-  // The domain allowlist check downstream is the real gate — this just picks
-  // which of the account's emails to check it against.
+  // The exact email allowlist check downstream is the real gate — this just
+  // picks which of the account's emails to check it against.
   const primary = emails.find((e) => e.primary && e.verified);
   if (!primary) return null;
   return { email: primary.email, name: user.name };
@@ -284,31 +360,39 @@ export async function exchangeMicrosoftCode(
 
 // Validates the CSRF state cookie set by the provider's initiate route
 // matches what came back on the callback — identical for every provider.
-export function checkOAuthState(request: Request): { code: string } | null {
+export function checkOAuthState(request: Request, provider: OAuthProvider): { code: string } | null {
   const url = new URL(request.url);
   const code = url.searchParams.get('code');
   const state = url.searchParams.get('state');
   const cookies = parseCookies(request.headers.get('cookie'));
-  if (!code || !state || state !== cookies['oauth-state']) return null;
+  if (!code || !state || state !== cookies[oauthStateCookieName(provider)]) return null;
   return { code };
 }
 
-// The shared tail of every provider's callback: gate by domain, provision
+// The shared tail of every provider's callback: gate by exact email, provision
 // the user, and hand back a signed-in redirect — identical regardless of
 // which provider proved the email address.
 export async function completeOAuthLogin(
-  db: D1Database, jwtSecret: string, allowedDomain: string, origin: string, profile: OAuthProfile,
-  cookieHeader: string | null = null,
+  db: D1Database, jwtSecret: string, allowedEmails: string | undefined, origin: string, profile: OAuthProfile,
+  cookieHeader: string | null = null, provider?: OAuthProvider,
 ): Promise<Response> {
-  if (!isAllowedEmail(profile.email, allowedDomain)) {
-    return Response.redirect(`${origin}/auth/error?reason=domain`, 302);
+  const errorRedirect = (reason: string) => new Response(null, {
+    status: 302,
+    headers: {
+      Location: `${origin}/auth/error?reason=${reason}`,
+      ...(provider ? { 'Set-Cookie': clearOAuthStateCookie(provider) } : {}),
+    },
+  });
+  if (!isAllowedEmail(profile.email, allowedEmails)) {
+    return errorRedirect('domain');
   }
   const user = await provisionUser(db, profile.email, profile.name);
-  const token = await signJWT({ sub: String(user.id), email: user.email, name: user.name }, jwtSecret);
+  const token = await signJWT({ sub: String(user.id), email: user.email, name: user.name, sv: user.session_version }, jwtSecret);
   // Signing in from the MCP consent page goes back there; nowhere else is accepted.
   const returnTo = parseCookies(cookieHeader)['return-to'];
   const path = returnTo?.startsWith('/authorize?') ? returnTo : '/app/today';
   const headers = new Headers({ Location: `${origin}${path}`, 'Set-Cookie': makeAuthCookie(token) });
   if (returnTo) headers.append('Set-Cookie', 'return-to=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure');
+  if (provider) headers.append('Set-Cookie', clearOAuthStateCookie(provider));
   return new Response(null, { status: 302, headers });
 }
