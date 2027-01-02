@@ -74,6 +74,9 @@ function isBlockedIPv6(address: string): boolean {
   if ((prefix & 0xfe00) === 0xfc00) return true;
   if ((prefix & 0xffc0) === 0xfe80) return true;
   if ((prefix & 0xff00) === 0xff00) return true;
+  if (prefix === 0x0064 && groups[1] === 0xff9b && groups.slice(2, 6).every((group) => group === 0)) return true;
+  if ((prefix & 0xffc0) === 0xfec0) return true;
+  if (prefix === 0x2002) return true;
   if ((prefix & 0xffff) === 0x0000 && groups.slice(1).every((group) => group === 0)) return true;
   if ((prefix & 0xffff) === 0xffff) {
     return isBlockedIPv4(ipv4FromHex(groups.slice(6).map((group) => group.toString(16).padStart(4, '0')).join('')));
@@ -114,9 +117,15 @@ function isBlockedHostname(hostname: string): boolean {
   }
   if (!hostname.includes('.')) return true;
   return hostname.endsWith('.localhost') || hostname.endsWith('.local')
-    || hostname.endsWith('.internal') || hostname.endsWith('.home.arpa');
+    || hostname.endsWith('.internal') || hostname.endsWith('.home.arpa')
+    || hostname.endsWith('.localdomain') || hostname.endsWith('.lan');
 }
 
+// Public literal IPv4 addresses are deliberately rejected. Workers cannot perform
+// synchronous DNS resolution inside endpoint validation, so allowing arbitrary
+// public IP literals would let an attacker point a subscription at an IP that
+// later resolves to an internal address via DNS rebinding or hosting reuse.
+// Public hostnames still cover standard push services (FCM, Mozilla, Apple, etc.).
 export function validatePushEndpoint(endpoint: string): boolean {
   if (typeof endpoint !== 'string' || endpoint.length === 0 || endpoint.length > MAX_ENDPOINT_LENGTH) return false;
   if (/[\u0000-\u001f\u007f]/.test(endpoint)) return false;
