@@ -22,6 +22,7 @@ export default defineConfig(async () => {
             TEST_MIGRATIONS: migrations,
             JWT_SECRET: 'test-secret-at-least-32-characters-long',
             DASH_TOKEN: 'test-dash-token',
+            DASH_USER_TOKEN: 'sam@example.com:sam-dash-token, owner@example.com:owner-dash-token, user-1@example.com:user-1-dash-token, user-2@example.com:user-2-dash-token, user-3@example.com:user-3-dash-token, user-4@example.com:user-4-dash-token, user-5@example.com:user-5-dash-token, user-6@example.com:user-6-dash-token, user-7@example.com:user-7-dash-token, user-8@example.com:user-8-dash-token',
             MCP_TOKEN: 'test-mcp-token',
             MCP_USER_EMAIL: 'owner@example.com',
             ALLOWED_EMAILS: 'sam@example.com, owner@example.com, e2e@example.com, back@example.com, user-1@example.com, user-2@example.com, user-3@example.com, user-4@example.com, user-5@example.com, user-6@example.com, user-7@example.com, user-8@example.com',
