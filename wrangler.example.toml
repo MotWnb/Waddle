@@ -25,6 +25,15 @@ migrations_dir = "migrations"
 binding = "OAUTH_KV"
 id = "00000000000000000000000000000001"
 
+# Required for the 5-minute notification sweep when push notifications are
+# enabled. Keeps per-delivery retry/backoff state; without this binding the
+# sweep fails closed (logs `state_unavailable`) and never marks tasks notified.
+# Create a dedicated namespace per deployment with:
+#   npx wrangler kv namespace create <your-worker>-notification-state
+[[kv_namespaces]]
+binding = "NOTIFICATION_STATE"
+id = "00000000000000000000000000000002"
+
 # Push-notification sweep for tasks with a due_time — see worker-entry.ts
 # and lib/notify-sweep.ts. 5 minutes is granular enough for a due-time
 # reminder without hammering D1/the push services every request.
