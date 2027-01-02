@@ -1,6 +1,6 @@
 import type { APIRoute } from 'astro';
 import { env } from 'cloudflare:workers';
-import { getMicrosoftAuthUrl, microsoftTenant } from '../../../utils/auth';
+import { getMicrosoftAuthUrl, microsoftTenant, makeOAuthStateCookie } from '../../../utils/auth';
 
 export const GET: APIRoute = async ({ request }) => {
   const tenant = microsoftTenant(env.AUTH_MICROSOFT_ID, env.AUTH_MICROSOFT_TENANT);
@@ -15,7 +15,7 @@ export const GET: APIRoute = async ({ request }) => {
     status: 302,
     headers: {
       Location: url,
-      'Set-Cookie': `oauth-state=${state}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600; Secure`,
+      'Set-Cookie': makeOAuthStateCookie('microsoft', state),
     },
   });
 };

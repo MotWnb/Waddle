@@ -1,7 +1,7 @@
 import { defineMiddleware } from 'astro:middleware';
 import { getActionContext } from 'astro:actions';
 import { env } from 'cloudflare:workers';
-import { parseCookies, verifyJWT } from './utils/auth';
+import { getValidSession, hasValidOrigin } from './utils/auth';
 
 function securityHeaders(response: Response, nonce: string): Response {
   const headers = new Headers(response.headers);
@@ -32,18 +32,6 @@ export const onRequest = defineMiddleware(async (context, next) => {
 
   locals.user = null;
   locals.cspNonce = crypto.randomUUID();
-  const cookies = parseCookies(request.headers.get('cookie'));
-  const token = cookies['auth-token'];
-  if (token) {
-    const payload = await verifyJWT(token, env.JWT_SECRET);
-    if (payload) {
-      locals.user = { id: parseInt(payload.sub, 10), email: payload.email, name: payload.name ?? null };
-    }
-  }
-
-  if (url.pathname.startsWith('/app') && !locals.user) {
-    return securityHeaders(new Response(null, { status: 302, headers: { Location: '/login' } }), locals.cspNonce);
-  }
 
   // Form-submitted actions are handled here rather than in a page, because a
   // form can live in the shared layout: `Astro.redirect()` returned from a
@@ -51,7 +39,24 @@ export const onRequest = defineMiddleware(async (context, next) => {
   // 303 back to the same path so the URL keeps no ?_action= and a refresh
   // can't resubmit. Errors fall through and render the page with the result.
   const { action, setActionResult, serializeActionResult } = getActionContext(context);
-  if (action?.calledFrom === 'form') {
+  const isFormAction = action?.calledFrom === 'form';
+  const isRpcAction = action?.calledFrom === 'rpc';
+  if (request.method === 'POST' && (isFormAction || isRpcAction) && !hasValidOrigin(request)) {
+    return securityHeaders(new Response('Forbidden', { status: 403 }), locals.cspNonce);
+  }
+
+  const session = await getValidSession(
+    request, env.DB, env.JWT_SECRET, env.ALLOWED_EMAILS, env.JWT_SECRET_PREVIOUS,
+  );
+  if (session) {
+    locals.user = { id: session.id, email: session.email, name: session.name };
+  }
+
+  if (url.pathname.startsWith('/app') && !locals.user) {
+    return securityHeaders(new Response(null, { status: 302, headers: { Location: '/login' } }), locals.cspNonce);
+  }
+
+  if (isFormAction) {
     const result = await action.handler();
     if (!result.error) {
       return securityHeaders(new Response(null, { status: 303, headers: { Location: url.pathname } }), locals.cspNonce);
