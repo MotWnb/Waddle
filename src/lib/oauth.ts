@@ -4,7 +4,7 @@ import {
 import { brandFor } from './brand';
 import { mcpPreflight, serveMcp } from './mcp';
 import { getUserByEmail } from './users';
-import { parseCookies, timingSafeEqual, verifyJWT } from '../utils/auth';
+import { getValidSession, isAllowedEmail, isAllowedOrigin, timingSafeEqual } from '../utils/auth';
 
 // OAuth 2.1 for /api/mcp: an MCP client registers itself, the person signs in
 // with their usual SSO and clicks Allow, and the client gets a token for that
@@ -14,6 +14,8 @@ export interface OAuthEnv {
   OAUTH_KV: KVNamespace;
   OAUTH_PROVIDER: OAuthHelpers;
   JWT_SECRET: string;
+  JWT_SECRET_PREVIOUS?: string;
+  ALLOWED_EMAILS?: string;
   MCP_TOKEN?: string;
   MCP_USER_EMAIL?: string;
   BRAND?: string;
@@ -36,7 +38,9 @@ export function withOAuth(
     apiHandler: {
       async fetch(req: Request, e: OAuthEnv, c: ExecutionContext) {
         if (req.method === 'OPTIONS') return mcpPreflight();
-        const user = await getUserByEmail(e.DB, (c as ExecutionContext<Props>).props.email);
+        const email = (c as ExecutionContext<Props>).props.email;
+        if (!isAllowedEmail(email, e.ALLOWED_EMAILS)) return new Response('Forbidden', { status: 403 });
+        const user = await getUserByEmail(e.DB, email);
         return user ? serveMcp(req, user) : new Response('Unknown user', { status: 403 });
       },
     },
@@ -81,11 +85,12 @@ async function authorize(request: Request, env: OAuthEnv): Promise<Response> {
   const url = new URL(request.url);
   const name = brandFor(env.BRAND).name;
   const oauth = env.OAUTH_PROVIDER;
-  const session = await verifyJWT(parseCookies(request.headers.get('cookie'))['auth-token'] ?? '', env.JWT_SECRET);
+  const session = await getValidSession(
+    request, env.DB, env.JWT_SECRET, env.ALLOWED_EMAILS, env.JWT_SECRET_PREVIOUS,
+  );
   try {
     if (request.method === 'POST') {
-      // SameSite=Lax keeps the session cookie off cross-site POSTs, and the
-      // handle is bound to the browser that opened the page.
+      if (!isAllowedOrigin(request)) return page('Forbidden', '<p>Cross-origin consent is not allowed.</p>', 403);
       if (!session) return page('Signed out', '<p>Start connecting again from your app.</p>', 401);
       const form = await request.formData();
       const handle = String(form.get('handle'));
@@ -96,7 +101,7 @@ async function authorize(request: Request, env: OAuthEnv): Promise<Response> {
       const approved = await oauth.approveConsent(request, handle);
       const { redirectTo } = await oauth.completeAuthorization({
         request: approved.request,
-        userId: session.sub,
+        userId: String(session.id),
         metadata: {},
         scope: approved.request.scope,
         props: { email: session.email } satisfies Props,

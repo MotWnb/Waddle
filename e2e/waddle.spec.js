@@ -4,7 +4,7 @@ import { expect, test } from '@playwright/test';
 import { signJWT } from '../src/utils/auth.ts';
 
 async function signIn(context, baseURL) {
-  const value = await signJWT({ sub: '1', email: 'e2e@example.com', name: 'E2E' }, 'e2e-only-secret-of-32-characters-or-more');
+  const value = await signJWT({ sub: '1', email: 'e2e@example.com', name: 'E2E', sv: 1 }, 'e2e-only-secret-of-32-characters-or-more');
   await context.addCookies([{ name: 'auth-token', value, url: baseURL }]);
 }
 

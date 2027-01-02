@@ -1,6 +1,6 @@
 import type { APIRoute } from 'astro';
 import { env } from 'cloudflare:workers';
-import { getGitHubAuthUrl } from '../../../utils/auth';
+import { getGitHubAuthUrl, makeOAuthStateCookie } from '../../../utils/auth';
 
 export const GET: APIRoute = async ({ request }) => {
   if (!env.AUTH_GITHUB_ID) {
@@ -14,7 +14,7 @@ export const GET: APIRoute = async ({ request }) => {
     status: 302,
     headers: {
       Location: url,
-      'Set-Cookie': `oauth-state=${state}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600; Secure`,
+      'Set-Cookie': makeOAuthStateCookie('github', state),
     },
   });
 };

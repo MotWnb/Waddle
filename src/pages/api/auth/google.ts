@@ -1,6 +1,6 @@
 import type { APIRoute } from 'astro';
 import { env } from 'cloudflare:workers';
-import { getGoogleAuthUrl } from '../../../utils/auth';
+import { getGoogleAuthUrl, makeOAuthStateCookie } from '../../../utils/auth';
 
 export const GET: APIRoute = async ({ request }) => {
   if (!env.AUTH_GOOGLE_ID || !env.AUTH_GOOGLE_SECRET) {
@@ -14,7 +14,7 @@ export const GET: APIRoute = async ({ request }) => {
     status: 302,
     headers: {
       Location: url,
-      'Set-Cookie': `oauth-state=${state}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600; Secure`,
+      'Set-Cookie': makeOAuthStateCookie('google', state),
     },
   });
 };
