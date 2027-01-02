@@ -12,7 +12,7 @@ const REQUIRED_TABLES = [
 ];
 
 const SEED_SQL = [
-  "INSERT INTO users (id,email,name,created_at) VALUES (1,'owner@example.com','Owner','2026-01-01 00:00:00');",
+  "INSERT INTO users (id,email,name,created_at,session_version) VALUES (1,'owner@example.com','Owner','2026-01-01 00:00:00',1),(2,'revoked@example.com','Revoked','2026-01-01 00:00:00',3);",
   "INSERT INTO projects (id,user_id,name,color,is_inbox,position,created_at,type,is_favorite,favorite_position,parent_project_id) VALUES (1,1,'Inbox',NULL,1,0,'2026-01-01 00:00:00','work',0,NULL,NULL),(2,1,'Work','#ff0000',0,1,'2026-01-01 00:00:00','private',1,0,1);",
   "INSERT INTO sections (id,project_id,name,position,created_at) VALUES (1,2,'Today',0,'2026-01-01 00:00:00');",
   "INSERT INTO tasks (id,user_id,project_id,section_id,parent_task_id,title,due_date,priority,done_at,position,created_at,updated_at,description,href,repeat_rule,due_time,notified_at) VALUES (1,1,1,NULL,NULL,'Root task','2026-01-02',2,NULL,0,'2026-01-01 00:00:00','2026-01-01 00:00:00','notes','https://example.com','FREQ=DAILY','09:00:00',NULL),(2,1,2,1,1,'Child task','2026-01-03',1,'2026-01-02 10:00:00',1,'2026-01-01 00:00:00','2026-01-02 10:00:00',NULL,NULL,NULL,'12:00:00','2026-01-02 11:00:00');",
@@ -143,6 +143,13 @@ export function validateDump(dump, { requireData = false } = {}) {
   }
 }
 
+export function hasSessionVersionSchema(dump) {
+  const usersTable = dump.match(/CREATE TABLE users \(([\s\S]*?)\);/i)?.[1] ?? '';
+  const hasColumn = /\bsession_version\b/i.test(usersTable);
+  const hasMigration = /'0009_add_user_session_version\.sql'/i.test(dump);
+  return hasColumn && hasMigration;
+}
+
 function performExport(options, repoRoot, target) {
   if (!options.output) throw new Error('export requires --output');
   const output = absolutePath(options.output);
@@ -176,12 +183,12 @@ export function exportDump(options, repoRoot) {
 export function restoreDump(options, repoRoot) {
   if (!options.dump) throw new Error('restore requires --dump');
   const dumpPath = absolutePath(options.dump);
-  validateDump(readFileSync(dumpPath, 'utf8'), { requireData: true });
+  const dump = readFileSync(dumpPath, 'utf8');
+  validateDump(dump, { requireData: true });
   const target = resolveTarget(options, repoRoot);
   if (!target.remote) {
     wrangler(['d1', 'migrations', 'apply', target.database, '--local', '-c', target.config], target.cwd);
   }
-  const dump = readFileSync(dumpPath, 'utf8');
   const cleanup = join(target.cwd, 'pre-restore-cleanup.sql');
   writeFileSync(
     cleanup,
@@ -209,6 +216,21 @@ export function restoreDump(options, repoRoot) {
     ],
     target.cwd,
   );
+  if (!hasSessionVersionSchema(dump)) {
+    const upgrade = join(target.cwd, 'upgrade-0009.sql');
+    writeFileSync(
+      upgrade,
+      [
+        'ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1;',
+        "INSERT OR IGNORE INTO d1_migrations (name, applied_at) VALUES ('0009_add_user_session_version.sql', datetime('now'));",
+      ].join('\n'),
+    );
+    wrangler(
+      ['d1', 'execute', target.database, target.remote ? '--remote' : '--local', '-c', target.config, '--file', upgrade],
+      target.cwd,
+    );
+    console.log(`Applied 0009 schema upgrade after pre-0009 dump restore (${target.remote ? 'remote' : 'local'})`);
+  }
   console.log(`Restore OK: ${dumpPath} -> ${target.database} (${target.remote ? 'remote' : 'local'})`);
   return { target };
 }
