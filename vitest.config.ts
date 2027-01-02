@@ -17,7 +17,7 @@ export default defineConfig(async () => {
         miniflare: {
           compatibilityDate: '2026-07-07',
           d1Databases: { DB: 'waddle-test' },
-          kvNamespaces: ['OAUTH_KV'],
+          kvNamespaces: ['OAUTH_KV', 'NOTIFICATION_STATE'],
           bindings: {
             TEST_MIGRATIONS: migrations,
             JWT_SECRET: 'test-secret-at-least-32-characters-long',
