@@ -1,5 +1,5 @@
 import {
-  OAuthProvider, AuthorizationError, type OAuthHelpers, type ConsentDescription,
+  OAuthProvider, OAuthError, AuthorizationError, type OAuthHelpers, type ConsentDescription,
 } from '@cloudflare/workers-oauth-provider';
 import { brandFor } from './brand';
 import { mcpPreflight, serveMcp } from './mcp';
@@ -23,6 +23,17 @@ export interface OAuthEnv {
 
 type Props = { email: string };
 
+function assertAllowlistedOauthProps(
+  props: unknown, allowedEmails: string | undefined,
+): asserts props is Props {
+  const email = typeof props === 'object' && props !== null && 'email' in props
+    ? String((props as { email: unknown }).email)
+    : '';
+  if (!isAllowedEmail(email, allowedEmails)) {
+    throw new OAuthError('invalid_grant', { description: 'Email is not allowlisted' });
+  }
+}
+
 export function withOAuth(
   request: Request, env: unknown, ctx: ExecutionContext, app: () => Response | Promise<Response>,
 ): Promise<Response> {
@@ -41,7 +52,8 @@ export function withOAuth(
         const email = (c as ExecutionContext<Props>).props.email;
         if (!isAllowedEmail(email, e.ALLOWED_EMAILS)) return new Response('Forbidden', { status: 403 });
         const user = await getUserByEmail(e.DB, email);
-        return user ? serveMcp(req, user) : new Response('Unknown user', { status: 403 });
+        if (!user || !isAllowedEmail(user.email, e.ALLOWED_EMAILS)) return new Response('Forbidden', { status: 403 });
+        return serveMcp(req, user);
       },
     },
     defaultHandler: {
@@ -51,7 +63,11 @@ export function withOAuth(
     },
     resolveExternalToken: async ({ token, env: e }) => {
       if (!e.MCP_TOKEN || !e.MCP_USER_EMAIL || !timingSafeEqual(token, e.MCP_TOKEN)) return null;
+      if (!isAllowedEmail(e.MCP_USER_EMAIL, e.ALLOWED_EMAILS)) return null;
       return { props: { email: e.MCP_USER_EMAIL }, audience: resource };
+    },
+    tokenExchangeCallback: async ({ props, env: e }) => {
+      assertAllowlistedOauthProps(props, e.ALLOWED_EMAILS);
     },
   });
   return provider.fetch(request, env as OAuthEnv, ctx);

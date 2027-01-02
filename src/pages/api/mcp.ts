@@ -10,7 +10,8 @@ import { isAllowedEmail, timingSafeEqual } from '../../utils/auth';
 async function authenticate(request: Request): Promise<User | null> {
   const header = request.headers.get('authorization') ?? '';
   const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
-  if (!token || !timingSafeEqual(token, env.MCP_TOKEN)) return null;
+  if (!token || !env.MCP_TOKEN || !env.MCP_USER_EMAIL || !timingSafeEqual(token, env.MCP_TOKEN)) return null;
+  if (!isAllowedEmail(env.MCP_USER_EMAIL, env.ALLOWED_EMAILS)) return null;
   return getUserByEmail(env.DB, env.MCP_USER_EMAIL);
 }
 
