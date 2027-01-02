@@ -533,13 +533,14 @@ export interface DueTaskNotification extends Task {
   auth: string;
 }
 
-// Cross-user (the sweep runs once for everyone, not per-request) — a task
-// with a due_time that has arrived or passed today, not yet notified, not
-// done, joined with every push subscription its owner has (so a task with
-// two subscribed devices yields two rows, one push each). A task with no
-// due_time never matches — there's nothing to compare "now" against.
+// Cross-user (the sweep runs once for everyone, not per-request) — overdue
+// and current due tasks with a due_time that has arrived, not yet notified,
+// not done, joined with every push subscription its owner has (so a task
+// with two subscribed devices yields two rows, one push each). A task with
+// no due_time never matches — there's nothing to compare "now" against.
+// Ordered oldest-first and bounded so a cron tick does unbounded work.
 export async function listTasksDueForNotification(
-  db: D1Database, todayISO: string, nowHHMM: string,
+  db: D1Database, todayISO: string, nowHHMM: string, limit = 100,
 ): Promise<DueTaskNotification[]> {
   const { results } = await db.prepare(
     `SELECT tasks.*, push_subscriptions.endpoint, push_subscriptions.p256dh, push_subscriptions.auth
@@ -547,13 +548,23 @@ export async function listTasksDueForNotification(
      JOIN push_subscriptions ON push_subscriptions.user_id = tasks.user_id
      WHERE tasks.done_at IS NULL
        AND tasks.notified_at IS NULL
-       AND tasks.due_date = ?
+       AND tasks.due_date <= ?
        AND tasks.due_time IS NOT NULL
-       AND tasks.due_time <= ?`,
-  ).bind(todayISO, nowHHMM).all<DueTaskNotification>();
+       AND (tasks.due_date < ? OR tasks.due_time <= ?)
+     ORDER BY tasks.due_date ASC, tasks.due_time ASC, tasks.id ASC, push_subscriptions.id ASC
+     LIMIT ?`,
+  ).bind(todayISO, todayISO, nowHHMM, Math.max(1, Math.floor(limit))).all<DueTaskNotification>();
   return results;
 }
 
 export async function markTaskNotified(db: D1Database, taskId: number): Promise<void> {
-  await db.prepare(`UPDATE tasks SET notified_at = datetime('now') WHERE id = ?`).bind(taskId).run();
+  await db.prepare(
+    `UPDATE tasks SET notified_at = datetime('now') WHERE id = ? AND notified_at IS NULL AND done_at IS NULL`,
+  ).bind(taskId).run();
+}
+
+export async function markTaskNotificationFailed(db: D1Database, taskId: number): Promise<void> {
+  await db.prepare(
+    `UPDATE tasks SET notified_at = datetime('now') WHERE id = ? AND notified_at IS NULL AND done_at IS NULL`,
+  ).bind(taskId).run();
 }

@@ -17,14 +17,16 @@ export default defineConfig(async () => {
         miniflare: {
           compatibilityDate: '2026-07-07',
           d1Databases: { DB: 'waddle-test' },
-          kvNamespaces: ['OAUTH_KV'],
+          kvNamespaces: ['OAUTH_KV', 'NOTIFICATION_STATE'],
           bindings: {
             TEST_MIGRATIONS: migrations,
             JWT_SECRET: 'test-secret-at-least-32-characters-long',
             DASH_TOKEN: 'test-dash-token',
             MCP_TOKEN: 'test-mcp-token',
             MCP_USER_EMAIL: 'owner@example.com',
-            ALLOWED_EMAIL_DOMAIN: 'example.com',
+            ALLOWED_EMAILS: 'sam@example.com, owner@example.com, e2e@example.com, back@example.com, user-1@example.com, user-2@example.com, user-3@example.com, user-4@example.com, user-5@example.com, user-6@example.com, user-7@example.com, user-8@example.com',
+            AUTH_GITHUB_ID: 'test-github-client-id',
+            AUTH_GITHUB_SECRET: 'test-github-client-secret',
           },
         },
       }),
