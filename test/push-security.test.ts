@@ -51,6 +51,8 @@ describe('push endpoint and key validation', () => {
   it('accepts standard HTTPS push endpoints on port 443', () => {
     expect(validatePushEndpoint('https://fcm.googleapis.com/fcm/send/abc')).toBe(true);
     expect(validatePushEndpoint('https://updates.push.services.mozilla.com/wpush/v2/token')).toBe(true);
+    expect(validatePushEndpoint('https://web.push.apple.com/QHw6...')).toBe(true);
+    expect(validatePushEndpoint('https://push.services.mozilla.com/send/token')).toBe(true);
     expect(validatePushEndpoint('https://push.example:443/send')).toBe(true);
     expect(validatePushEndpoint('https://[2606:4700::1111]/send')).toBe(true);
   });
@@ -95,6 +97,28 @@ describe('push endpoint and key validation', () => {
     ]) {
       expect(validatePushEndpoint(endpoint), endpoint).toBe(false);
     }
+  });
+
+  it('rejects NAT64, site-local, 6to4 IPv6 ranges and local hostname suffixes', () => {
+    for (const endpoint of [
+      'https://[64:ff9b::127.0.0.1]/send',
+      'https://[64:ff9b::169.254.169.254]/send',
+      'https://[64:ff9b::8.8.8.8]/send',
+      'https://[fec0::1]/send',
+      'https://[fec1:ffff:ffff:ffff:ffff:ffff:ffff:ffff]/send',
+      'https://[2002:7f00:0001::1]/send',
+      'https://[2002:a9fe:a9fe::1]/send',
+      'https://[2002:0808:0808::1]/send',
+      'https://service.localdomain/send',
+      'https://service.lan/send',
+    ]) {
+      expect(validatePushEndpoint(endpoint), endpoint).toBe(false);
+    }
+  });
+
+  it('conservatively rejects public literal IPv4 addresses', () => {
+    expect(validatePushEndpoint('https://1.1.1.1/send')).toBe(false);
+    expect(validatePushEndpoint('https://8.8.8.8/send')).toBe(false);
   });
 
   it('accepts valid P-256 keys and rejects malformed keys', () => {
