@@ -161,7 +161,7 @@ describe('sendPush', () => {
       { endpoint: 'https://push.example/send', p256dh: 'bad', auth: validAuth },
       { endpoint: 'https://push.example/send', p256dh: validP256dh, auth: 'bad' },
     ]) {
-      expect(await sendPush(pushEnv, subscription, { data: { title: 'Test' } })).toEqual({ ok: false, expired: false });
+      expect(await sendPush(pushEnv, subscription, { data: { title: 'Test' } })).toEqual({ ok: false, expired: false, retryable: false });
     }
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -175,7 +175,7 @@ describe('sendPush', () => {
     const result = await sendPush(pushEnv, { endpoint: 'https://fcm.googleapis.com/fcm/send/abc', ...keys }, {
       data: { title: 'Test' },
     });
-    expect(result).toEqual({ ok: true, expired: false });
+    expect(result).toMatchObject({ ok: true, expired: false, status: 201, retryable: false });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][0]).toBe('https://fcm.googleapis.com/fcm/send/abc');
     expect(fetchMock.mock.calls[0][1].redirect).toBe('error');

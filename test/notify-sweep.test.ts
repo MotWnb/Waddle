@@ -32,6 +32,17 @@ function expired(): SendPushResult {
   return { ok: false, expired: true, status: 410, retryable: false };
 }
 
+async function makeSubscriptionKeys(): Promise<{ p256dh: string; auth: string }> {
+  const keyPair = await crypto.subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits'],
+  ) as CryptoKeyPair;
+  const toBase64url = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const p256dh = toBase64url(new Uint8Array(await crypto.subtle.exportKey('raw', keyPair.publicKey)));
+  const auth = toBase64url(crypto.getRandomValues(new Uint8Array(16)));
+  return { p256dh, auth };
+}
+
 async function createDueTask(title: string, dueDate = '2026-03-10', dueTime = '09:00') {
   return db.createTask(env.DB, userId, { projectId, title, dueDate, dueTime });
 }
@@ -59,7 +70,8 @@ beforeEach(async () => {
     .bind(`sweep-${crypto.randomUUID()}@example.com`).first<{ id: number }>();
   userId = user!.id;
   projectId = (await db.createProject(env.DB, userId, 'Project')).id;
-  await db.savePushSubscription(env.DB, userId, ENDPOINT, 'p256dh', 'auth');
+  const subscriptionKeys = await makeSubscriptionKeys();
+  await db.savePushSubscription(env.DB, userId, ENDPOINT, subscriptionKeys.p256dh, subscriptionKeys.auth);
 });
 
 describe('notification delivery state machine', () => {
