@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { isValidRepeatRule } from './repeat';
+import { validatePushEndpoint, validatePushKeys } from './push-validation';
 
 export const requiredText = (message: string) => z.string().trim().min(1, message);
 export const idParam = z.coerce.number().int().positive();
@@ -126,11 +127,16 @@ export const toggleTaskDoneSchema = z.object({ taskId: idParam });
 export const deleteTaskSchema = z.object({ taskId: idParam });
 
 export const subscribePushSchema = z.object({
-  endpoint: z.string().url(),
-  p256dh: z.string().min(1),
-  auth: z.string().min(1),
+  endpoint: z.string().refine(validatePushEndpoint, 'Invalid push endpoint'),
+  p256dh: z.string(),
+  auth: z.string(),
+}).refine(({ p256dh, auth }) => validatePushKeys(p256dh, auth), {
+  message: 'Invalid push subscription keys',
+  path: ['p256dh'],
 });
-export const unsubscribePushSchema = z.object({ endpoint: z.string().url() });
+export const unsubscribePushSchema = z.object({
+  endpoint: z.string().refine(validatePushEndpoint, 'Invalid push endpoint'),
+});
 export const reorderTasksSchema = z.object({
   projectId: idParam,
   sectionId: idParam.nullable().optional(),

@@ -1,4 +1,5 @@
 import { nextDueDate } from './repeat';
+import { validatePushEndpoint, validatePushKeys } from './push-validation';
 
 export class NotFoundError extends Error {}
 
@@ -91,6 +92,7 @@ async function assertEligibleParent(db: D1Database, userId: number, parentProjec
 // Like the other one-level checks, this exists because SQLite can't express
 // "no grandchildren" as a table constraint.
 export class ValidationError extends Error {}
+export class ConflictError extends Error {}
 
 export async function setProjectParent(
   db: D1Database, userId: number, projectId: number, parentProjectId: number | null,
@@ -510,10 +512,19 @@ export async function reorderTasks(
 export async function savePushSubscription(
   db: D1Database, userId: number, endpoint: string, p256dh: string, auth: string,
 ): Promise<void> {
-  await db.prepare(
-    `INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth) VALUES (?, ?, ?, ?)
-     ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth`,
-  ).bind(userId, endpoint, p256dh, auth).run();
+  if (!validatePushEndpoint(endpoint) || !validatePushKeys(p256dh, auth)) {
+    throw new ValidationError('Invalid push subscription');
+  }
+  const result = await db.prepare(
+    `INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth)
+     SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM push_subscriptions WHERE endpoint = ?)`,
+  ).bind(userId, endpoint, p256dh, auth, endpoint).run();
+  if (result.meta?.changes > 0) return;
+
+  const updated = await db.prepare(
+    `UPDATE push_subscriptions SET p256dh = ?, auth = ? WHERE endpoint = ? AND user_id = ?`,
+  ).bind(p256dh, auth, endpoint, userId).run();
+  if (updated.meta?.changes === 0) throw new ConflictError('Push subscription belongs to another user');
 }
 
 export async function deletePushSubscription(db: D1Database, userId: number, endpoint: string): Promise<void> {
