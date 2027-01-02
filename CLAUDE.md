@@ -47,8 +47,10 @@ Self-hosted Todoist alternative for one team, "Waddle". Astro SSR on Cloudflare 
 | `AUTH_MICROSOFT_TENANT` | Your own Entra tenant ID, required for Microsoft sign-in — unset/`common`/`organizations`/`consumers` keeps it off, since Graph's `mail` is unverified and another tenant could claim your addresses |
 | `MCP_TOKEN` | Bearer token for `/api/mcp` — optional, leave unset to disable it |
 | `MCP_USER_EMAIL` | Which existing user `MCP_TOKEN` authenticates as — optional, required if `MCP_TOKEN` is set |
-| `DASH_TOKEN` | Bearer token for `/api/today` (overdue + due-today feed, and completing/reopening those tasks, for an external dashboard) — optional, leave unset to disable it |
-| `DASH_UPTIME_URL` | URL the cron POSTs to every 15 minutes with `DASH_TOKEN` — optional, no ping if unset. |
+| `DASH_TOKEN` | Shared Bearer token for `/api/today` (overdue + due-today feed, and completing/reopening those tasks, for an external dashboard) — optional; leave unset to disable it. Requires `DASH_USER_TOKEN` and an exact `ALLOWED_EMAILS` match. |
+| `DASH_USER_TOKEN` | Comma-separated `<email>:<userToken>` bindings for `/api/today` — required when `DASH_TOKEN` is set. The caller sends `X-Dash-User-Token: <email>:<userToken>`; only the bound allowlisted user's tasks are accessible, and query/body `email` values cannot override identity. Rotate one user's token by replacing only that entry and running `wrangler secret put DASH_USER_TOKEN`. |
+| `DASH_UPTIME_URL` | URL the cron POSTs to every 15 minutes with `UPTIME_PING_TOKEN` — optional, no ping if unset. Keep `UPTIME_PING_TOKEN` distinct from `DASH_TOKEN`. |
+| `UPTIME_PING_TOKEN` | Dedicated low-privilege Bearer token for `DASH_UPTIME_URL` pings — set alongside `DASH_UPTIME_URL`; never reuse `DASH_TOKEN`. |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | Push notifications (see below) — optional, leave unset to hide the sidebar's "Notifications" toggle. Generate with the command in `.env.example`; `VAPID_SUBJECT` is a `mailto:` address |
 
 Local: put these in `.dev.vars` (gitignored, see `.env.example` for the variable names). Production: `npx wrangler secret put <NAME>`.
