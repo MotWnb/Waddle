@@ -5,7 +5,7 @@ Self-hosted Todoist alternative for one team, "Waddle". Astro SSR on Cloudflare 
 ## What this app is
 
 - **Internal only** — no public registration.
-- **Google, GitHub, and Microsoft SSO** — all restricted to one domain, set via the `ALLOWED_EMAIL_DOMAIN` secret; the domain check is the real gate for every provider, not just a consent-screen hint. Non-allowed domains are rejected at each provider's callback with a redirect to `/auth/error?reason=domain`; see `src/utils/auth.ts`'s `isAllowedEmail`. Google is the only one treated as required — GitHub and Microsoft are optional, additional sign-in options, gated on `AUTH_GITHUB_ID`/`AUTH_MICROSOFT_ID` being set (both unset by default; `login.astro` only shows a provider's button if its ID is configured). See "OAuth setup" below.
+- **GitHub, Google, and Microsoft SSO** — all restricted to an exact email allowlist, set via the `ALLOWED_EMAILS` secret (comma-separated addresses); this exact check is the real gate for every provider, not just a consent-screen hint. Non-allowed emails are rejected at each provider's callback with a redirect to `/auth/error?reason=domain`; see `src/utils/auth.ts`'s `isAllowedEmail`. Missing or empty config fails closed. GitHub OAuth is the required browser auth path for the selected GitHub-only deployment; Google and Microsoft remain optional additional providers (Google is omitted here). `login.astro` only shows a provider's button when its credentials are configured. See "OAuth setup" below.
 - **Statistics** — `/app/stats` computes streaks, a GitHub-style completion heatmap, and breakdowns by weekday/hour/project/priority/work-vs-private, all server-side from every task the user has ever created (`lib/stats.ts`, unit tested). No client JS, no new dependencies.
 - **Personal, per-user data** — every user has their own projects/sections/tasks. No sharing, no assignment, no cross-user visibility. Every user gets an auto-created, un-renameable, un-deletable "Inbox" project on first login.
 - **Responsive down to phone width** — sidebar collapses into a hamburger-triggered drawer below 768px (CSS-only, via a `peer`-checked checkbox in `AppLayout.astro`; no JS). At 768px+, the sidebar can also be manually collapsed (⌘B, or the toggle buttons) — a separate, JS/localStorage-backed preference (`sidebar.ts` + the `data-sidebar-collapsed` attribute set on `<html>`), independent of the mobile drawer. English UI, no labels.
@@ -36,20 +36,21 @@ Self-hosted Todoist alternative for one team, "Waddle". Astro SSR on Cloudflare 
 | Secret | Purpose |
 |---|---|
 | `JWT_SECRET` | HS256 JWT signing (min 32 chars) |
-| `AUTH_GOOGLE_ID` | Google OAuth client ID |
-| `AUTH_GOOGLE_SECRET` | Google OAuth client secret |
-| `ALLOWED_EMAIL_DOMAIN` | Domain allowed to sign in via any provider (no `@`, e.g. `example.com`) |
+| `ALLOWED_EMAILS` | Exact email addresses allowed to sign in via any provider, comma-separated (e.g. `you@example.com,other@example.com`); missing or empty fails closed |
+| `AUTH_GITHUB_ID` / `AUTH_GITHUB_SECRET` | GitHub OAuth App credentials — required for browser sign-in in the GitHub-only deployment |
 | `APP_TAGLINE` | Subtitle under the app name on the sign-in page — optional, defaults to "The internal task list for your team." (`login.astro`) |
 | `BRAND` | Optional. `fraai` gives Fraai Agency's own install the Fraai design (name "Fraai Todo", dark, its mark): `src/lib/brand.ts`, `src/styles/brand-fraai.css`, `public/fraai/`. Unset = Waddle and its duck. The Fraai name and mark are not for other installs. |
 | `TIMEZONE` | IANA timezone name — optional, defaults to `Europe/Brussels`. Governs "today", due-time notifications, and Statistics' local-time breakdowns (`lib/dates.ts`'s `DEFAULT_TIMEZONE`, `lib/stats.ts`) |
 | `DATE_LOCALE` | BCP 47 locale tag — optional, defaults to `en-GB`. Governs date/weekday display formatting (`lib/format.ts`'s `DEFAULT_DATE_LOCALE`) — passed to client-built rows (`task-create.ts`) via `data-locale` on `AppLayout.astro`'s `<body>`, since those have no server env access of their own |
-| `AUTH_GITHUB_ID` / `AUTH_GITHUB_SECRET` | GitHub OAuth App credentials — optional, leave unset to hide the "Sign in with GitHub" button |
+| `AUTH_GOOGLE_ID` / `AUTH_GOOGLE_SECRET` | Google OAuth client ID/secret — optional; omitted for the GitHub-only deployment |
 | `AUTH_MICROSOFT_ID` / `AUTH_MICROSOFT_SECRET` | Azure AD (Entra) app registration credentials — optional, leave unset to hide the "Sign in with Microsoft" button |
 | `AUTH_MICROSOFT_TENANT` | Your own Entra tenant ID, required for Microsoft sign-in — unset/`common`/`organizations`/`consumers` keeps it off, since Graph's `mail` is unverified and another tenant could claim your addresses |
 | `MCP_TOKEN` | Bearer token for `/api/mcp` — optional, leave unset to disable it |
 | `MCP_USER_EMAIL` | Which existing user `MCP_TOKEN` authenticates as — optional, required if `MCP_TOKEN` is set |
-| `DASH_TOKEN` | Bearer token for `/api/today` (overdue + due-today feed, and completing/reopening those tasks, for an external dashboard) — optional, leave unset to disable it |
-| `DASH_UPTIME_URL` | URL the cron POSTs to every 15 minutes with `DASH_TOKEN` — optional, no ping if unset. |
+| `DASH_TOKEN` | Shared Bearer token for `/api/today` (overdue + due-today feed, and completing/reopening those tasks, for an external dashboard) — optional; leave unset to disable it. Requires `DASH_USER_TOKEN` and an exact `ALLOWED_EMAILS` match. |
+| `DASH_USER_TOKEN` | Comma-separated `<email>:<userToken>` bindings for `/api/today` — required when `DASH_TOKEN` is set. The caller sends `X-Dash-User-Token: <email>:<userToken>`; only the bound allowlisted user's tasks are accessible, and query/body `email` values cannot override identity. Rotate one user's token by replacing only that entry and running `wrangler secret put DASH_USER_TOKEN`. |
+| `DASH_UPTIME_URL` | URL the cron POSTs to every 15 minutes with `UPTIME_PING_TOKEN` — optional, no ping if unset. Keep `UPTIME_PING_TOKEN` distinct from `DASH_TOKEN`. |
+| `UPTIME_PING_TOKEN` | Dedicated low-privilege Bearer token for `DASH_UPTIME_URL` pings — set alongside `DASH_UPTIME_URL`; never reuse `DASH_TOKEN`. |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | Push notifications (see below) — optional, leave unset to hide the sidebar's "Notifications" toggle. Generate with the command in `.env.example`; `VAPID_SUBJECT` is a `mailto:` address |
 
 Local: put these in `.dev.vars` (gitignored, see `.env.example` for the variable names). Production: `npx wrangler secret put <NAME>`.
@@ -88,15 +89,13 @@ A task with a due date *and* a due time (`tasks.due_time`, `"HH:MM"`, set from t
 
 ## OAuth setup
 
-Google is required; GitHub and Microsoft are optional — set up only the ones you want to offer.
+GitHub is required for browser sign-in in the GitHub-only deployment; Google and Microsoft are optional additional providers and are omitted unless configured.
 
-**Google** — in Google Cloud Console, create an OAuth 2.0 Web Application credential with these authorized redirect URIs:
+**GitHub (required)** — in GitHub → Settings → Developer settings → OAuth Apps → New OAuth App, set the "Authorization callback URL" to `${origin}/api/auth/callback/github` (for example `https://<your-domain>/api/auth/callback/github`; for local development use `http://localhost:4321/api/auth/callback/github`).
+
+**Google (optional, omitted for the GitHub-only deployment)** — in Google Cloud Console, create an OAuth 2.0 Web Application credential with these authorized redirect URIs:
 - `https://<your-domain>/api/auth/callback`
 - `http://localhost:4321/api/auth/callback`
-
-**GitHub** (optional) — in GitHub → Settings → Developer settings → OAuth Apps → New OAuth App, set the "Authorization callback URL" to:
-- `https://<your-domain>/api/auth/callback/github`
-- `http://localhost:4321/api/auth/callback/github` (GitHub OAuth Apps only allow one callback URL per app — use a second, dev-only OAuth App for local testing, or just test against the deployed URL)
 
 **Microsoft** (optional) — in the Azure Portal → Entra ID → App registrations → New registration, add a Web platform redirect URI:
 - `https://<your-domain>/api/auth/callback/microsoft`
@@ -128,7 +127,7 @@ After any `package.json` change, regenerate the lockfile with a full wipe (`rm -
 
 - `src/middleware.ts` — JWT verification, route guard for `/app/*`, security response headers (CSP with a per-request nonce, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`)
 - `src/layouts/AppLayout.astro` — the sidebar shell every `/app/*` page renders into. Takes an optional `projects` prop — every current page already fetches its own project list for its own rendering, so it passes that straight through instead of making AppLayout query D1 a second time for the same rows. A new page should do the same (pass `projects={projects}`) rather than let AppLayout fall back to fetching it itself.
-- `src/utils/auth.ts` — Google/GitHub/Microsoft OAuth helpers, JWT sign/verify, domain allowlist (`isAllowedEmail`, checked against `ALLOWED_EMAIL_DOMAIN`), plus the shared `checkOAuthState`/`completeOAuthLogin` every provider's callback route calls into
+- `src/utils/auth.ts` — Google/GitHub/Microsoft OAuth helpers, JWT sign/verify, exact email allowlist (`isAllowedEmail`, checked against `ALLOWED_EMAILS`), plus the shared `checkOAuthState`/`completeOAuthLogin` every provider's callback route calls into
 - `src/pages/api/auth/{google,github,microsoft}.ts` + `src/pages/api/auth/callback.ts` (Google) / `callback/{github,microsoft}.ts` — one initiate + one callback route per provider; Google's routes keep their original (non-nested) paths because existing OAuth apps already register that redirect URI, new providers use `/api/auth/callback/<provider>`
 - `src/lib/users.ts` — user + inbox-project auto-provisioning on login
 - `src/lib/db.ts` — all project/section/task queries, scoped to the acting user

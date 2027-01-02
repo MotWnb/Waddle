@@ -1,5 +1,5 @@
 # Copy to wrangler.toml (gitignored) and fill in your own `name`, `database_id`
-# and KV `id` — see README.md's "Deploying your own instance".
+# and optional KV `id` — see README.md's "Deploying your own instance".
 #
 # No custom domain is configured here on purpose — `npm run deploy` gives a free
 # workers.dev URL. To bind your own domain, set WORKER_DOMAIN at deploy time,
@@ -19,15 +19,20 @@ database_name = "waddle"
 database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "migrations"
 
-[[kv_namespaces]]
-binding = "SESSION"
-id = "00000000000000000000000000000000"
-
 # Optional: lets MCP clients such as claude.ai connect with a sign-in (OAuth)
 # instead of MCP_TOKEN. Remove to turn that off.
 [[kv_namespaces]]
 binding = "OAUTH_KV"
 id = "00000000000000000000000000000001"
+
+# Required for the 5-minute notification sweep when push notifications are
+# enabled. Keeps per-delivery retry/backoff state; without this binding the
+# sweep fails closed (logs `state_unavailable`) and never marks tasks notified.
+# Create a dedicated namespace per deployment with:
+#   npx wrangler kv namespace create <your-worker>-notification-state
+[[kv_namespaces]]
+binding = "NOTIFICATION_STATE"
+id = "00000000000000000000000000000002"
 
 # Push-notification sweep for tasks with a due_time — see worker-entry.ts
 # and lib/notify-sweep.ts. 5 minutes is granular enough for a due-time
