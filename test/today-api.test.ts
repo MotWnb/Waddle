@@ -53,6 +53,29 @@ describe('GET /api/today (dash feed)', () => {
     expect(body.dueToday).toEqual([]);
   });
 
+  it('route fails closed when DASH_TOKEN, DASH_USER_TOKEN or ALLOWED_EMAILS is missing', async () => {
+    const originalToken = env.DASH_TOKEN;
+    const originalUserTokens = env.DASH_USER_TOKEN;
+    const originalAllowed = env.ALLOWED_EMAILS;
+    const mutableEnv = env as Record<string, unknown>;
+    try {
+      mutableEnv.DASH_TOKEN = '';
+      expect((await call('sam@example.com')).status).toBe(404);
+      mutableEnv.DASH_TOKEN = originalToken;
+      mutableEnv.DASH_USER_TOKEN = '';
+      expect((await call('sam@example.com')).status).toBe(404);
+      mutableEnv.DASH_USER_TOKEN = originalUserTokens;
+      mutableEnv.ALLOWED_EMAILS = '';
+      expect((await call('sam@example.com')).status).toBe(401);
+      mutableEnv.ALLOWED_EMAILS = '  ';
+      expect((await call('sam@example.com')).status).toBe(401);
+    } finally {
+      mutableEnv.DASH_TOKEN = originalToken;
+      mutableEnv.DASH_USER_TOKEN = originalUserTokens;
+      mutableEnv.ALLOWED_EMAILS = originalAllowed;
+    }
+  });
+
   it('fails closed when DASH_TOKEN, DASH_USER_TOKEN or ALLOWED_EMAILS is missing', () => {
     const config = { DASH_TOKEN: dashToken, DASH_USER_TOKEN: dashUserTokens, ALLOWED_EMAILS: 'sam@example.com' };
     const request = new Request('https://todo.test/api/today', {
@@ -117,6 +140,14 @@ describe('POST /api/today (complete from the dash)', () => {
   it('fails closed when the bound email is removed from ALLOWED_EMAILS', async () => {
     const me = await newUser();
     const t = await db.createTask(env.DB, me.id, { projectId: me.projectId, title: 'Do it', dueDate: todayISO() } as any);
+    const originalAllowed = env.ALLOWED_EMAILS;
+    (env as Record<string, unknown>).ALLOWED_EMAILS = 'owner@example.com';
+    try {
+      expect((await call(me.email, dashToken, userTokenFor(me.email))).status).toBe(401);
+      expect((await post({ taskId: t.id, done: true }, dashToken, userTokenFor(me.email))).status).toBe(401);
+    } finally {
+      (env as Record<string, unknown>).ALLOWED_EMAILS = originalAllowed;
+    }
     const removedRequest = new Request('https://todo.test/api/today', {
       method: 'POST',
       headers: {

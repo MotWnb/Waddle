@@ -1,16 +1,7 @@
 import { handle } from '@astrojs/cloudflare/handler';
 import { runNotificationSweep } from './lib/notify-sweep';
 import { withOAuth } from './lib/oauth';
-
-// Opt-in: the URL comes from the deployment's own config, so a self-hosted copy
-// never sends its DASH_TOKEN anywhere it didn't choose.
-async function pingDashUptime({ DASH_UPTIME_URL: url, DASH_TOKEN: token }: { DASH_UPTIME_URL?: string; DASH_TOKEN?: string }) {
-  if (!url || !token) return;
-  const r = await fetch(url, {
-    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-  });
-  if (!r.ok) console.error('dash uptime check failed', r.status);
-}
+import { pingDashUptime } from './lib/uptime-ping';
 
 // Astro's own Cloudflare entrypoint (@astrojs/cloudflare/entrypoints/server)
 // only exports `fetch` — this wraps the same `handle` it re-exports, adding
