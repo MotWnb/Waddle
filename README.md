@@ -13,7 +13,7 @@ A self-hosted Todoist alternative that talks to Claude natively: task management
 
 ![Statistics page: streaks, a GitHub-style activity heatmap, and day/hour breakdowns](docs/screenshot.png)
 
-Astro SSR on Cloudflare Workers, D1 for storage, GitHub OAuth (with optional Google/Microsoft providers) restricted to one domain of your choosing (no forking required, see below). Runs comfortably on Cloudflare's free tier for a small team, so self-hosting costs $0 where a per-seat SaaS plan doesn't.
+Astro SSR on Cloudflare Workers, D1 for storage, GitHub OAuth (with optional Google/Microsoft providers) restricted to an exact email allowlist (`ALLOWED_EMAILS`) that you control (no forking required, see below). Runs comfortably on Cloudflare's free tier for a small team, so self-hosting costs $0 where a per-seat SaaS plan doesn't.
 
 ## Try it with Claude
 
@@ -136,16 +136,17 @@ npx wrangler login   # opens your browser to connect this CLI to your Cloudflare
 <details>
 <summary>Show steps</summary>
 
-This app needs one required Cloudflare resource under your own account (also free), plus an optional KV namespace for MCP sign-in. Start from the example config, then create them:
+This app needs one required Cloudflare resource under your own account (also free), plus KV namespaces for MCP sign-in and notification delivery state. Start from the example config, then create them:
 
 ```bash
 cp wrangler.example.toml wrangler.toml
 npx wrangler d1 create todo-app
 npx wrangler kv namespace create OAUTH_KV   # optional: sign-in for MCP clients
+npx wrangler kv namespace create todo-app-notification-state  # required for push retry state
 ```
 
 - **D1** is Cloudflare's hosted SQL database (think "free hosted SQLite"). Every project and task lives here.
-- **KV** is a simple key-value store: `OAUTH_KV` holds the sign-ins of MCP clients. Skip it by deleting its block from `wrangler.toml`; browser login uses signed JWT cookies and needs no KV.
+- **KV** is a simple key-value store: `OAUTH_KV` holds the sign-ins of MCP clients (skip its block if you don't use MCP OAuth); `NOTIFICATION_STATE` holds per-delivery retry/backoff state for the 5-minute push sweep. Keep `NOTIFICATION_STATE` bound whenever push notifications are enabled — without it the sweep fails closed (`state_unavailable`) rather than falsely marking tasks as notified. Browser login uses signed JWT cookies and needs no KV.
 
 Each command prints a block of TOML like this. Copy the `database_id` (from the first command) and the optional `id` (from the KV command) into `wrangler.toml`, replacing the placeholders on those same lines:
 
@@ -165,7 +166,7 @@ Also change `name` at the top of `wrangler.toml` to whatever you want your Worke
 
 GitHub OAuth is required for browser sign-in in the GitHub-only deployment. Google and Microsoft are optional additional providers and are omitted unless you configure them. Use your actual `workers.dev` URL from step 2 wherever you see `<your-app>`.
 
-**GitHub (required)**: in GitHub → Settings → Developer settings → OAuth Apps → New OAuth App, set the Homepage URL to `https://<your-domain>` and the Authorization callback URL to `https://<your-domain>/api/auth/callback/github`. The callback path is `/api/auth/callback/github`, i.e. `${origin}/api/auth/callback/github` relative to the deployment origin.
+**GitHub (required)**: in GitHub → Settings → Developer settings → OAuth Apps → New OAuth App, set the Homepage URL to `https://<your-domain>` and the Authorization callback URL to `https://<your-domain>/api/auth/callback/github`. The callback path is `/api/auth/callback/github`, i.e. `${origin}/api/auth/callback/github` relative to the deployment origin. When changing your custom domain, update the GitHub OAuth App's Homepage URL and Authorization callback URL to the new origin before switching traffic; the callback is derived from the request origin, so an unregistered origin fails at GitHub.
 
 **Google (optional, omitted for this deployment)**: in [Google Cloud Console](https://console.cloud.google.com/apis/credentials), create a project if you don't have one, then **Create Credentials → OAuth client ID → Application type: Web application**. Add these under "Authorized redirect URIs":
 - `https://<your-app>.<your-subdomain>.workers.dev/api/auth/callback`
@@ -229,9 +230,10 @@ npx wrangler dev            # Preview against a Cloudflare Worker runtime locall
 npm run deploy             # Build and deploy to Cloudflare
 npm run db:migrate:local   # Apply migrations to the local D1 database
 npm run db:migrate:remote  # Apply migrations to production
+npm run db:backup:roundtrip  # Verify D1 backup/restore on disposable local D1
 ```
 
-See `CLAUDE.md` for architecture, the full list of required secrets, and the MCP tool reference.
+See `CLAUDE.md` for architecture, the full list of required secrets, and the MCP tool reference. For KV backup/rebuild, secret rotation, `ALLOWED_EMAILS` containment, OAuth callback changes, and Cloudflare Free Plan operational limits, see `docs/D1_BACKUP_RECOVERY.md`.
 
 ## Why "Waddle"
 
